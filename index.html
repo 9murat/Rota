@@ -132,7 +132,9 @@
 'use strict';
 
 // ---------- Constants ----------
-const ORS_BASE = 'https://api.openrouteservice.org';
+// HeiGIT moved the API from api.openrouteservice.org to api.heigit.org (old URL shut down in Nov 2026)
+const ORS_DIRECTIONS_URL = 'https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson';
+const ORS_GEOCODE_URL = 'https://api.heigit.org/pelias/v1/search';
 const ISTANBUL_CENTER = [41.0082, 28.9784];
 const ISTANBUL_BOUNDS = { minLat: 40.7, maxLat: 41.7, minLng: 27.9, maxLng: 30.0 };
 const STORAGE_KEYS = { zones: 'routeAssistant.zones.v1', apiKey: 'routeAssistant.orsKey.v1' };
@@ -399,7 +401,7 @@ async function searchDestination() {
   });
 
   try {
-    const response = await fetch(`${ORS_BASE}/geocode/search?${params}`);
+    const response = await fetch(`${ORS_GEOCODE_URL}?${params}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     showResults(data.features || []);
@@ -447,7 +449,7 @@ async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey) {
   if (avoidHighways) options.avoid_features = ['highways'];
   if (Object.keys(options).length) body.options = options;
 
-  const response = await fetch(`${ORS_BASE}/v2/directions/driving-car/geojson`, {
+  const response = await fetch(ORS_DIRECTIONS_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: apiKey },
     body: JSON.stringify(body),
