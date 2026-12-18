@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rota Asistanı</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root {
+    --ink: #14213d;
+    --paper: #f7f8fa;
+    --alert: #d7263d;
+    --route: #0b6e99;
+    --muted: #5b6577;
+    --ok: #1b7f5c;
+    --line: #d9dee7;
+    box-sizing: border-box;
+  }
+  *, *::before, *::after { box-sizing: inherit; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--paper); }
+  #map { position: fixed; inset: 0; }
+
+  .top {
+    position: fixed; z-index: 1000; left: 0; right: 0;
+    top: env(safe-area-inset-top, 0px);
+    padding: 10px; display: flex; gap: 8px; flex-wrap: wrap;
+  }
+  .top input { flex: 1; min-width: 0; }
+  #results { flex-basis: 100%; margin: 0; padding: 0; list-style: none; background: #fff; border-radius: 10px; box-shadow: 0 2px 10px rgba(20,33,61,.25); overflow: hidden; }
+  #results li button { width: 100%; text-align: left; background: #fff; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; color: var(--ink); font-weight: 400; }
+
+  .sheet {
+    position: fixed; z-index: 1000; left: 0; right: 0; bottom: 0;
+    max-height: 62vh; display: flex; flex-direction: column;
+    background: #fff; border-radius: 16px 16px 0 0;
+    box-shadow: 0 -4px 18px rgba(20,33,61,.22);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .sheet.collapsed .body { display: none; }
+  .handle { background: transparent; color: var(--muted); border: 0; font-weight: 500; min-height: 40px; }
+  .body { overflow-y: auto; padding: 0 14px 14px; display: grid; gap: 12px; }
+
+  input, select, button { font: inherit; min-height: 44px; border-radius: 10px; border: 1px solid var(--line); padding: 0 12px; background: #fff; color: var(--ink); }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: var(--route); color: #fff; border-color: var(--route); }
+  button.danger { color: var(--alert); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  :focus-visible { outline: 3px solid var(--route); outline-offset: 2px; }
+
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; min-width: 0; }
+  .seg button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  label.check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+  label.check input { min-height: 0; width: 22px; height: 22px; }
+  h2 { font-size: 1rem; margin: 4px 0 0; }
+  .hint { color: var(--muted); font-size: .9rem; margin: 0; }
+  #status { margin: 0; white-space: pre-line; line-height: 1.45; }
+  #status.error { color: var(--alert); }
+  #zoneList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  #zoneList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  #zoneList button { min-height: 36px; }
+  details summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="top">
+  <input id="destQuery" type="search" placeholder="Varış adresi ara" enterkeyhint="search" aria-label="Varış adresi">
+  <button id="searchBtn" type="button">Ara</button>
+  <ul id="results" hidden></ul>
+</div>
+
+<section class="sheet" id="sheet" aria-label="Rota paneli">
+  <button class="handle" id="handle" type="button" aria-expanded="true">Paneli küçült</button>
+  <div class="body">
+    <div>
+      <p class="hint">Haritaya dokununca ne olsun?</p>
+      <div class="row seg" id="modeButtons">
+        <button type="button" data-mode="zone" aria-pressed="true">Çevirme ekle</button>
+        <button type="button" data-mode="start" aria-pressed="false">Başlangıç</button>
+        <button type="button" data-mode="dest" aria-pressed="false">Varış</button>
+      </div>
+    </div>
+
+    <button id="gpsBtn" type="button">Konumumu başlangıç yap</button>
+
+    <div class="row">
+      <select id="radius" aria-label="Daire yarıçapı">
+        <option value="200">200 m</option>
+        <option value="300" selected>300 m</option>
+        <option value="500">500 m</option>
+      </select>
+      <select id="ttl" aria-label="Kaç dakika geçerli">
+        <option value="60">60 dk</option>
+        <option value="120" selected>120 dk</option>
+        <option value="180">180 dk</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <input id="pasteInput" type="text" placeholder="Koordinat veya Google Maps linki yapıştır" aria-label="Çevirme konumu yapıştır">
+      <button id="pasteBtn" type="button" style="flex:0 0 auto">Ekle</button>
+    </div>
+
+    <label class="check"><input id="avoidHighways" type="checkbox"> Otoyollardan kaçın</label>
+
+    <div class="row">
+      <button id="routeBtn" class="primary" type="button">Rota çiz</button>
+      <button id="gmapsBtn" type="button" disabled>Google Maps'te aç</button>
+    </div>
+
+    <p id="status" role="status" aria-live="polite"></p>
+
+    <h2>Çevirme noktaları</h2>
+    <ul id="zoneList"></ul>
+
+    <details id="settings">
+      <summary>Ayarlar</summary>
+      <p class="hint">Rota için ücretsiz bir OpenRouteService anahtarı gerekir (openrouteservice.org adresinden kayıt olun). Anahtar sadece bu telefonda saklanır.</p>
+      <div class="row">
+        <input id="apiKey" type="password" placeholder="OpenRouteService anahtarı" autocomplete="off" aria-label="API anahtarı">
+        <button id="saveKeyBtn" type="button" style="flex:0 0 auto">Kaydet</button>
+      </div>
+    </details>
+  </div>
+</section>
+
+<script>
+'use strict';
+
+// ---------- Constants ----------
+const ORS_BASE = 'https://api.openrouteservice.org';
+const ISTANBUL_CENTER = [41.0082, 28.9784];
+const ISTANBUL_BOUNDS = { minLat: 40.7, maxLat: 41.7, minLng: 27.9, maxLng: 30.0 };
+const STORAGE_KEYS = { zones: 'routeAssistant.zones.v1', apiKey: 'routeAssistant.orsKey.v1' };
+const MAX_GMAPS_WAYPOINTS = 8;
+
+// ---------- State ----------
+const state = {
+  zones: [],          // { id, lat, lng, radius, expiresAt }
+  start: null,        // { lat, lng }
+  dest: null,
+  tapMode: 'zone',    // 'zone' | 'start' | 'dest'
+  lastRoute: null,    // latlngs of the last avoiding route
+};
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- Storage helpers ----------
+function storageGet(key) {
+  try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+function storageSet(key, value) {
+  try { localStorage.setItem(key, value); } catch (e) { /* storage may be unavailable */ }
+}
+function loadZones() {
+  try {
+    const parsed = JSON.parse(storageGet(STORAGE_KEYS.zones) || '[]');
+    state.zones = Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    state.zones = [];
+  }
+  pruneZones();
+}
+function saveZones() { storageSet(STORAGE_KEYS.zones, JSON.stringify(state.zones)); }
+function pruneZones() {
+  const now = Date.now();
+  state.zones = state.zones.filter((z) => z.expiresAt > now);
+}
+
+// ---------- Map setup ----------
+const map = L.map('map', { zoomControl: false }).setView(ISTANBUL_CENTER, 11);
+L.control.zoom({ position: 'topright' }).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; OpenStreetMap contributors',
+}).addTo(map);
+
+const zoneLayer = L.layerGroup().addTo(map);
+const pointLayer = L.layerGroup().addTo(map);
+const routeLayer = L.layerGroup().addTo(map);
+
+// ---------- Geometry helpers ----------
+function circleToRing(zone, steps = 16) {
+  const dLat = zone.radius / 111320;
+  const dLng = zone.radius / (111320 * Math.cos((zone.lat * Math.PI) / 180));
+  const ring = [];
+  for (let i = 0; i < steps; i++) {
+    const angle = (2 * Math.PI * i) / steps;
+    ring.push([zone.lng + dLng * Math.cos(angle), zone.lat + dLat * Math.sin(angle)]);
+  }
+  ring.push(ring[0]); // GeoJSON rings must be closed
+  return ring;
+}
+
+function distanceToSegmentMeters(point, a, b) {
+  const k = Math.cos((point[0] * Math.PI) / 180);
+  const toXY = (q) => [(q[1] - point[1]) * 111320 * k, (q[0] - point[0]) * 111320];
+  const [ax, ay] = toXY(a);
+  const [bx, by] = toXY(b);
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 ? -(ax * dx + ay * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(ax + t * dx, ay + t * dy);
+}
+
+function routeHitsZone(latlngs, zone) {
+  const center = [zone.lat, zone.lng];
+  for (let i = 0; i < latlngs.length - 1; i++) {
+    if (distanceToSegmentMeters(center, latlngs[i], latlngs[i + 1]) <= zone.radius) return true;
+  }
+  return false;
+}
+
+function isInIstanbul(lat, lng) {
+  const b = ISTANBUL_BOUNDS;
+  return lat >= b.minLat && lat <= b.maxLat && lng >= b.minLng && lng <= b.maxLng;
+}
+
+// ---------- Location parsing (coordinates or Google Maps links) ----------
+function parseLocation(text) {
+  const value = decodeURIComponent(text.trim());
+  const patterns = [
+    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
+    /@(-?\d+\.\d+),(-?\d+\.\d+)/,
+    /[?&](?:q|ll|query|destination)=(-?\d+\.\d+),\s*(-?\d+\.\d+)/,
+    /(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/,
+  ];
+  for (const pattern of patterns) {
+    const match = value.match(pattern);
+    if (match) {
+      const lat = parseFloat(match[1]);
+      const lng = parseFloat(match[2]);
+      if (isInIstanbul(lat, lng)) return { lat, lng };
+    }
+  }
+  return null;
+}
+
+// ---------- Rendering ----------
+function formatTimeLeft(expiresAt) {
+  const minutes = Math.max(1, Math.ceil((expiresAt - Date.now()) / 60000));
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return h ? `${h} sa ${m} dk kaldı` : `${m} dk kaldı`;
+}
+
+function renderZones() {
+  zoneLayer.clearLayers();
+  const list = $('zoneList');
+  list.textContent = '';
+
+  if (!state.zones.length) {
+    const li = document.createElement('li');
+    li.textContent = 'Henüz nokta yok. Haritaya dokunarak veya konum yapıştırarak ekleyin.';
+    li.className = 'hint';
+    list.appendChild(li);
+    return;
+  }
+
+  state.zones.forEach((zone, index) => {
+    L.circle([zone.lat, zone.lng], {
+      radius: zone.radius, color: '#d7263d', weight: 2, fillColor: '#d7263d', fillOpacity: 0.2,
+    }).addTo(zoneLayer);
+
+    const li = document.createElement('li');
+    const label = document.createElement('span');
+    label.textContent = `Nokta ${index + 1} · ${zone.radius} m · ${formatTimeLeft(zone.expiresAt)}`;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'danger';
+    remove.textContent = 'Sil';
+    remove.addEventListener('click', () => removeZone(zone.id));
+    li.append(label, remove);
+    list.appendChild(li);
+  });
+}
+
+function renderPoints() {
+  pointLayer.clearLayers();
+  if (state.start) {
+    L.circleMarker([state.start.lat, state.start.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#1b7f5c', fillOpacity: 1 })
+      .bindTooltip('Başlangıç').addTo(pointLayer);
+  }
+  if (state.dest) {
+    L.circleMarker([state.dest.lat, state.dest.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#14213d', fillOpacity: 1 })
+      .bindTooltip('Varış').addTo(pointLayer);
+  }
+}
+
+function setStatus(message, isError = false) {
+  const el = $('status');
+  el.textContent = message;
+  el.className = isError ? 'error' : '';
+}
+
+// ---------- Zone actions ----------
+function addZone(lat, lng) {
+  const radius = parseInt($('radius').value, 10);
+  const ttlMinutes = parseInt($('ttl').value, 10);
+  state.zones.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    lat, lng, radius,
+    expiresAt: Date.now() + ttlMinutes * 60000,
+  });
+  saveZones();
+  renderZones();
+}
+
+function removeZone(id) {
+  state.zones = state.zones.filter((z) => z.id !== id);
+  saveZones();
+  renderZones();
+}
+
+// ---------- Map interactions ----------
+map.on('click', (event) => {
+  const { lat, lng } = event.latlng;
+  if (state.tapMode === 'zone') addZone(lat, lng);
+  else if (state.tapMode === 'start') { state.start = { lat, lng }; renderPoints(); }
+  else { state.dest = { lat, lng }; renderPoints(); }
+});
+
+$('modeButtons').addEventListener('click', (event) => {
+  const button = event.target.closest('button[data-mode]');
+  if (!button) return;
+  state.tapMode = button.dataset.mode;
+  document.querySelectorAll('#modeButtons button').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b === button));
+  });
+});
+
+$('handle').addEventListener('click', () => {
+  const sheet = $('sheet');
+  const collapsed = sheet.classList.toggle('collapsed');
+  $('handle').setAttribute('aria-expanded', String(!collapsed));
+  $('handle').textContent = collapsed ? 'Paneli aç' : 'Paneli küçült';
+});
+
+$('gpsBtn').addEventListener('click', () => {
+  if (!navigator.geolocation) return setStatus('Bu tarayıcı konum özelliğini desteklemiyor.', true);
+  setStatus('Konum alınıyor...');
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      state.start = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      renderPoints();
+      map.setView([state.start.lat, state.start.lng], 14);
+      setStatus('Başlangıç noktası konumunuz olarak ayarlandı.');
+    },
+    () => setStatus('Konum alınamadı. Tarayıcıda konum iznini verin.', true),
+    { enableHighAccuracy: true, timeout: 15000 }
+  );
+});
+
+$('pasteBtn').addEventListener('click', () => {
+  const text = $('pasteInput').value;
+  if (!text.trim()) return setStatus('Önce bir koordinat veya link yapıştırın.', true);
+  if (/goo\.gl|maps\.app/i.test(text)) {
+    return setStatus('Kısa linkler henüz desteklenmiyor. Linki Google Maps\'te açın, iğneye uzun basıp koordinatı kopyalayın.', true);
+  }
+  let point = null;
+  try { point = parseLocation(text); } catch (e) { point = null; }
+  if (!point) return setStatus('Konum anlaşılamadı veya İstanbul dışında. Örnek: 41.0082, 28.9784', true);
+  addZone(point.lat, point.lng);
+  map.setView([point.lat, point.lng], 15);
+  $('pasteInput').value = '';
+  setStatus('Çevirme noktası eklendi.');
+});
+
+$('saveKeyBtn').addEventListener('click', () => {
+  storageSet(STORAGE_KEYS.apiKey, $('apiKey').value.trim());
+  setStatus('Anahtar kaydedildi.');
+});
+
+// ---------- Destination search (OpenRouteService geocoding) ----------
+async function searchDestination() {
+  const key = storageGet(STORAGE_KEYS.apiKey);
+  const query = $('destQuery').value.trim();
+  if (!key) return setStatus('Önce Ayarlar bölümüne OpenRouteService anahtarını girin.', true);
+  if (!query) return;
+
+  const center = map.getCenter();
+  const params = new URLSearchParams({
+    api_key: key,
+    text: query,
+    size: '5',
+    'boundary.country': 'TR',
+    'boundary.rect.min_lon': String(ISTANBUL_BOUNDS.minLng),
+    'boundary.rect.min_lat': String(ISTANBUL_BOUNDS.minLat),
+    'boundary.rect.max_lon': String(ISTANBUL_BOUNDS.maxLng),
+    'boundary.rect.max_lat': String(ISTANBUL_BOUNDS.maxLat),
+    'focus.point.lon': String(center.lng),
+    'focus.point.lat': String(center.lat),
+  });
+
+  try {
+    const response = await fetch(`${ORS_BASE}/geocode/search?${params}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    showResults(data.features || []);
+  } catch (error) {
+    setStatus(`Adres aranamadı (${error.message}). Anahtarı ve internet bağlantısını kontrol edin.`, true);
+  }
+}
+
+function showResults(features) {
+  const list = $('results');
+  list.textContent = '';
+  if (!features.length) {
+    setStatus('Adres bulunamadı. Haritaya dokunup "Varış" modunda da seçebilirsiniz.', true);
+    list.hidden = true;
+    return;
+  }
+  features.forEach((feature) => {
+    const [lng, lat] = feature.geometry.coordinates;
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = feature.properties.label;
+    button.addEventListener('click', () => {
+      state.dest = { lat, lng };
+      renderPoints();
+      map.setView([lat, lng], 14);
+      list.hidden = true;
+    });
+    li.appendChild(button);
+    list.appendChild(li);
+  });
+  list.hidden = false;
+}
+
+$('searchBtn').addEventListener('click', searchDestination);
+$('destQuery').addEventListener('keydown', (event) => { if (event.key === 'Enter') searchDestination(); });
+
+// ---------- Routing (OpenRouteService directions) ----------
+async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey) {
+  const body = { coordinates, instructions: false, preference: 'recommended' };
+  const options = {};
+  if (avoidRings.length) {
+    options.avoid_polygons = { type: 'MultiPolygon', coordinates: avoidRings.map((ring) => [ring]) };
+  }
+  if (avoidHighways) options.avoid_features = ['highways'];
+  if (Object.keys(options).length) body.options = options;
+
+  const response = await fetch(`${ORS_BASE}/v2/directions/driving-car/geojson`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: apiKey },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    const error = new Error((err.error && err.error.message) || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+
+  const data = await response.json();
+  const feature = data.features[0];
+  return {
+    latlngs: feature.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
+    distance: feature.properties.summary.distance,
+    duration: feature.properties.summary.duration,
+  };
+}
+
+const formatKm = (meters) => (meters / 1000).toFixed(1).replace('.', ',');
+const formatMin = (seconds) => Math.round(seconds / 60);
+
+async function planRoute() {
+  const apiKey = storageGet(STORAGE_KEYS.apiKey);
+  if (!apiKey) return setStatus('Önce Ayarlar bölümüne OpenRouteService anahtarını girin.', true);
+  if (!state.start || !state.dest) return setStatus('Başlangıç ve varış noktalarını seçin.', true);
+
+  pruneZones();
+  saveZones();
+  renderZones();
+
+  const routeBtn = $('routeBtn');
+  routeBtn.disabled = true;
+  setStatus('Rota hesaplanıyor...');
+
+  const coordinates = [[state.start.lng, state.start.lat], [state.dest.lng, state.dest.lat]];
+  const avoidHighways = $('avoidHighways').checked;
+  const rings = state.zones.map((zone) => circleToRing(zone));
+
+  try {
+    const normal = await fetchRoute(coordinates, [], avoidHighways, apiKey);
+    const safe = rings.length ? await fetchRoute(coordinates, rings, avoidHighways, apiKey) : normal;
+
+    routeLayer.clearLayers();
+    if (rings.length) {
+      L.polyline(normal.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8 }).addTo(routeLayer);
+    }
+    const line = L.polyline(safe.latlngs, { color: '#0b6e99', weight: 6 }).addTo(routeLayer);
+    map.fitBounds(line.getBounds(), { padding: [40, 40] });
+    state.lastRoute = safe.latlngs;
+    $('gmapsBtn').disabled = false;
+
+    const hits = state.zones.filter((zone) => routeHitsZone(normal.latlngs, zone)).length;
+    const extra = formatMin(safe.duration) - formatMin(normal.duration);
+    let message = `Önerilen rota: ${formatKm(safe.distance)} km · ${formatMin(safe.duration)} dk`;
+    if (rings.length) {
+      message += `\nNormal rota: ${formatKm(normal.distance)} km · ${formatMin(normal.duration)} dk`;
+      message += hits
+        ? `\nNormal rota ${hits} çevirme noktasına denk geliyordu. Yeni rota ${extra > 0 ? extra + ' dk daha uzun' : 'aynı sürede'}.`
+        : '\nNormal rota işaretli noktalara uğramıyor.';
+    }
+    setStatus(message);
+  } catch (error) {
+    if (error.status === 429) setStatus('Günlük ücretsiz rota limiti doldu. Yarın tekrar deneyin.', true);
+    else if (error.status === 401 || error.status === 403) setStatus('API anahtarı geçersiz. Ayarlardan kontrol edin.', true);
+    else setStatus(`Rota bulunamadı. Başlangıç veya varış bir çevirme dairesinin içinde olabilir ya da daireler tüm yolları kapatıyor.\n(${error.message})`, true);
+  } finally {
+    routeBtn.disabled = false;
+  }
+}
+
+$('routeBtn').addEventListener('click', planRoute);
+
+// ---------- Hand the route over to Google Maps ----------
+$('gmapsBtn').addEventListener('click', () => {
+  if (!state.lastRoute || !state.start || !state.dest) return;
+  const points = state.lastRoute;
+  const waypoints = [];
+  for (let i = 1; i <= MAX_GMAPS_WAYPOINTS; i++) {
+    const p = points[Math.floor((i * (points.length - 1)) / (MAX_GMAPS_WAYPOINTS + 1))];
+    waypoints.push(`${p[0].toFixed(5)},${p[1].toFixed(5)}`);
+  }
+  const url = 'https://www.google.com/maps/dir/?api=1'
+    + `&origin=${state.start.lat},${state.start.lng}`
+    + `&destination=${state.dest.lat},${state.dest.lng}`
+    + `&waypoints=${encodeURIComponent(waypoints.join('|'))}`
+    + '&travelmode=driving';
+  window.open(url, '_blank');
+});
+
+// ---------- Init ----------
+loadZones();
+renderZones();
+renderPoints();
+$('apiKey').value = storageGet(STORAGE_KEYS.apiKey) || '';
+if (!storageGet(STORAGE_KEYS.apiKey)) $('settings').open = true;
+setInterval(() => { pruneZones(); saveZones(); renderZones(); }, 30000);
+</script>
+</body>
+</html>
