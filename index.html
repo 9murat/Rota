@@ -62,6 +62,21 @@
   #zoneList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
   #zoneList button { min-height: 36px; }
   details summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 600; }
+
+  /* Navigation mode */
+  body.navigating .top, body.navigating .sheet { display: none; }
+  .navBanner { position: fixed; z-index: 1100; left: 0; right: 0; top: 0; display: flex; gap: 14px; align-items: center;
+    padding: calc(env(safe-area-inset-top, 0px) + 10px) 14px 12px; background: var(--ink); color: #fff; }
+  .navBanner[hidden], .navBar[hidden] { display: none; }
+  .navIcon { font-size: 3rem; line-height: 1; width: 3.5rem; text-align: center; flex: 0 0 auto; }
+  .navDist { font-size: 2rem; font-weight: 700; line-height: 1.1; }
+  .navInstr { font-size: 1.15rem; line-height: 1.3; }
+  .navBar { position: fixed; z-index: 1100; left: 0; right: 0; bottom: 0; display: grid; gap: 10px; background: #fff;
+    border-radius: 16px 16px 0 0; box-shadow: 0 -4px 18px rgba(20,33,61,.22);
+    padding: 12px 14px calc(env(safe-area-inset-bottom, 0px) + 12px); }
+  .navStats { font-weight: 700; font-size: 1.15rem; }
+  .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; }
+  .navButtons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 </style>
 </head>
 <body>
@@ -111,6 +126,7 @@
       <button id="routeBtn" class="primary" type="button">Rota çiz</button>
       <button id="gmapsBtn" type="button" disabled>Google Maps'te aç</button>
     </div>
+    <button id="navBtn" class="primary" type="button" disabled>Navigasyonu başlat</button>
 
     <p id="status" role="status" aria-live="polite"></p>
 
@@ -128,6 +144,25 @@
   </div>
 </section>
 
+<div class="navBanner" id="navBanner" hidden>
+  <div class="navIcon" id="navIcon" aria-hidden="true"></div>
+  <div>
+    <div class="navDist" id="navDist"></div>
+    <div class="navInstr" id="navInstr"></div>
+  </div>
+</div>
+
+<div class="navBar" id="navBar" hidden>
+  <p class="navNotice" id="navNotice" role="status" aria-live="polite"></p>
+  <div class="navStats" id="navStats"></div>
+  <div class="navButtons">
+    <button id="navFollowBtn" type="button" hidden>Takip et</button>
+    <button id="navVoiceBtn" type="button" aria-pressed="true">Ses: açık</button>
+    <button id="navRerouteBtn" type="button">Yeniden hesapla</button>
+    <button id="navStopBtn" type="button" class="danger">Bitir</button>
+  </div>
+</div>
+
 <script>
 'use strict';
 
@@ -139,6 +174,10 @@ const ISTANBUL_CENTER = [41.0082, 28.9784];
 const ISTANBUL_BOUNDS = { minLat: 40.7, maxLat: 41.7, minLng: 27.9, maxLng: 30.0 };
 const STORAGE_KEYS = { zones: 'routeAssistant.zones.v1', apiKey: 'routeAssistant.orsKey.v1' };
 const MAX_GMAPS_WAYPOINTS = 8;
+const OFF_ROUTE_METERS = 60;      // farther than this from the route counts as off-route
+const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the route
+const MAX_ACCURACY_METERS = 80;   // ignore GPS fixes worse than this
+const ANNOUNCE_AT = [80, 300];    // voice announcement distances (ascending)
 
 // ---------- State ----------
 const state = {
@@ -147,6 +186,14 @@ const state = {
   dest: null,
   tapMode: 'zone',    // 'zone' | 'start' | 'dest'
   lastRoute: null,    // latlngs of the last avoiding route
+  lastSteps: null,    // turn steps of the last avoiding route
+  lastDuration: 0,    // seconds
+};
+
+const nav = {
+  active: false, watchId: null, route: [], cum: [], steps: [], total: 1, duration: 0,
+  lastIdx: 0, offCount: 0, follow: true, voiceOn: true, announced: new Set(),
+  arrived: false, introSpoken: false, wakeLock: null, lastPos: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -184,6 +231,7 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
 const zoneLayer = L.layerGroup().addTo(map);
 const pointLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
+const navLayer = L.layerGroup().addTo(map);
 
 // ---------- Geometry helpers ----------
 function circleToRing(zone, steps = 16) {
@@ -198,7 +246,8 @@ function circleToRing(zone, steps = 16) {
   return ring;
 }
 
-function distanceToSegmentMeters(point, a, b) {
+// Projects a point onto segment a-b. Returns distance in meters and t (0..1 position along the segment).
+function projectToSegment(point, a, b) {
   const k = Math.cos((point[0] * Math.PI) / 180);
   const toXY = (q) => [(q[1] - point[1]) * 111320 * k, (q[0] - point[0]) * 111320];
   const [ax, ay] = toXY(a);
@@ -208,7 +257,11 @@ function distanceToSegmentMeters(point, a, b) {
   const len2 = dx * dx + dy * dy;
   let t = len2 ? -(ax * dx + ay * dy) / len2 : 0;
   t = Math.max(0, Math.min(1, t));
-  return Math.hypot(ax + t * dx, ay + t * dy);
+  return { distance: Math.hypot(ax + t * dx, ay + t * dy), t };
+}
+
+function distanceToSegmentMeters(point, a, b) {
+  return projectToSegment(point, a, b).distance;
 }
 
 function routeHitsZone(latlngs, zone) {
@@ -299,6 +352,7 @@ function setStatus(message, isError = false) {
   const el = $('status');
   el.textContent = message;
   el.className = isError ? 'error' : '';
+  if (nav.active) setNavNotice(isError ? message.split('\n')[0] : '');
 }
 
 // ---------- Zone actions ----------
@@ -322,6 +376,7 @@ function removeZone(id) {
 
 // ---------- Map interactions ----------
 map.on('click', (event) => {
+  if (nav.active) return;
   const { lat, lng } = event.latlng;
   if (state.tapMode === 'zone') addZone(lat, lng);
   else if (state.tapMode === 'start') { state.start = { lat, lng }; renderPoints(); }
@@ -440,8 +495,8 @@ $('searchBtn').addEventListener('click', searchDestination);
 $('destQuery').addEventListener('keydown', (event) => { if (event.key === 'Enter') searchDestination(); });
 
 // ---------- Routing (OpenRouteService directions) ----------
-async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey) {
-  const body = { coordinates, instructions: false, preference: 'recommended' };
+async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey, withSteps = false) {
+  const body = { coordinates, instructions: withSteps, preference: 'recommended' };
   const options = {};
   if (avoidRings.length) {
     options.avoid_polygons = { type: 'MultiPolygon', coordinates: avoidRings.map((ring) => [ring]) };
@@ -468,13 +523,32 @@ async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey) {
     latlngs: feature.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
     distance: feature.properties.summary.distance,
     duration: feature.properties.summary.duration,
+    steps: extractSteps(feature),
   };
+}
+
+function extractSteps(feature) {
+  const steps = [];
+  ((feature.properties && feature.properties.segments) || []).forEach((segment) => {
+    (segment.steps || []).forEach((step) => {
+      steps.push({
+        type: step.type,
+        name: step.name,
+        distance: step.distance,
+        duration: step.duration,
+        startIdx: step.way_points[0],
+        endIdx: step.way_points[1],
+        exitNumber: step.exit_number,
+      });
+    });
+  });
+  return steps;
 }
 
 const formatKm = (meters) => (meters / 1000).toFixed(1).replace('.', ',');
 const formatMin = (seconds) => Math.round(seconds / 60);
 
-async function planRoute() {
+async function planRoute(options = {}) {
   const apiKey = storageGet(STORAGE_KEYS.apiKey);
   if (!apiKey) return setStatus('Önce Ayarlar bölümüne OpenRouteService anahtarını girin.', true);
   if (!state.start || !state.dest) return setStatus('Başlangıç ve varış noktalarını seçin.', true);
@@ -492,16 +566,18 @@ async function planRoute() {
   const rings = state.zones.map((zone) => circleToRing(zone));
 
   try {
-    const normal = await fetchRoute(coordinates, [], avoidHighways, apiKey);
-    const safe = rings.length ? await fetchRoute(coordinates, rings, avoidHighways, apiKey) : normal;
+    const safe = await fetchRoute(coordinates, rings, avoidHighways, apiKey, true);
+    const normal = rings.length ? await fetchRoute(coordinates, [], avoidHighways, apiKey) : safe;
 
     routeLayer.clearLayers();
     if (rings.length) {
       L.polyline(normal.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8 }).addTo(routeLayer);
     }
     const line = L.polyline(safe.latlngs, { color: '#0b6e99', weight: 6 }).addTo(routeLayer);
-    map.fitBounds(line.getBounds(), { padding: [40, 40] });
+    if (options.fit !== false) map.fitBounds(line.getBounds(), { padding: [40, 40] });
     state.lastRoute = safe.latlngs;
+    state.lastSteps = safe.steps;
+    state.lastDuration = safe.duration;
     $('gmapsBtn').disabled = false;
 
     const hits = state.zones.filter((zone) => routeHitsZone(normal.latlngs, zone)).length;
@@ -514,16 +590,283 @@ async function planRoute() {
         : '\nNormal rota işaretli noktalara uğramıyor.';
     }
     setStatus(message);
+    $('navBtn').disabled = false;
+    return true;
   } catch (error) {
     if (error.status === 429) setStatus('Günlük ücretsiz rota limiti doldu. Yarın tekrar deneyin.', true);
     else if (error.status === 401 || error.status === 403) setStatus('API anahtarı geçersiz. Ayarlardan kontrol edin.', true);
     else setStatus(`Rota bulunamadı. Başlangıç veya varış bir çevirme dairesinin içinde olabilir ya da daireler tüm yolları kapatıyor.\n(${error.message})`, true);
+    return false;
   } finally {
     routeBtn.disabled = false;
   }
 }
 
 $('routeBtn').addEventListener('click', planRoute);
+
+// ---------- Turn-by-turn navigation ----------
+// OpenRouteService step types -> Turkish phrases (we do not depend on the API's language support).
+const TURN_TEXT = {
+  0: 'sola dönün', 1: 'sağa dönün', 2: 'keskin sola dönün', 3: 'keskin sağa dönün',
+  4: 'hafif sola dönün', 5: 'hafif sağa dönün', 6: 'düz devam edin', 7: 'kavşağa girin',
+  8: 'kavşaktan çıkın', 9: 'U dönüşü yapın', 10: 'varış noktasına ulaşacaksınız', 11: 'yola çıkın',
+  12: 'solda kalın', 13: 'sağda kalın',
+};
+const TURN_ICON = {
+  0: '←', 1: '→', 2: '↙', 3: '↘', 4: '↖', 5: '↗', 6: '↑', 7: '⟳', 8: '⟳', 9: '↶', 10: '⚑', 11: '↑', 12: '↖', 13: '↗',
+};
+
+const capitalize = (text) => text.charAt(0).toLocaleUpperCase('tr-TR') + text.slice(1);
+
+function formatDistance(meters) {
+  if (meters < 1000) return `${Math.max(10, Math.round(meters / 10) * 10)} m`;
+  return `${(meters / 1000).toFixed(1).replace('.', ',')} km`;
+}
+
+function spokenDistance(meters) {
+  if (meters < 1000) return `${Math.max(50, Math.round(meters / 50) * 50)} metre`;
+  return `${(meters / 1000).toFixed(1).replace('.', ',')} kilometre`;
+}
+
+function describeStep(step) {
+  let text = TURN_TEXT[step.type] || 'devam edin';
+  if (step.type === 7 && step.exitNumber) text = `kavşağa girin, ${step.exitNumber}. çıkıştan çıkın`;
+  const street = step.name && step.name !== '-' ? step.name : '';
+  return { text, street };
+}
+
+function setNavNotice(message) { $('navNotice').textContent = message || ''; }
+
+function speak(text) {
+  if (!nav.voiceOn || !('speechSynthesis' in window)) return;
+  try {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'tr-TR';
+    const voice = speechSynthesis.getVoices().find((v) => v.lang && v.lang.toLowerCase().startsWith('tr'));
+    if (voice) utterance.voice = voice;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(utterance);
+  } catch (e) { /* voice is optional */ }
+}
+
+function buildCumulative(latlngs) {
+  const cum = [0];
+  for (let i = 1; i < latlngs.length; i++) cum.push(cum[i - 1] + map.distance(latlngs[i - 1], latlngs[i]));
+  return cum;
+}
+
+function loadNavRoute() {
+  nav.route = state.lastRoute;
+  nav.steps = state.lastSteps || [];
+  nav.cum = buildCumulative(nav.route);
+  nav.total = nav.cum[nav.cum.length - 1] || 1;
+  nav.duration = state.lastDuration || 0;
+  nav.lastIdx = 0;
+  nav.offCount = 0;
+  nav.announced = new Set();
+  nav.arrived = false;
+}
+
+function locateOnRoute(point) {
+  const pts = nav.route;
+  const search = (from, to) => {
+    let best = { distance: Infinity };
+    for (let i = from; i < Math.min(to, pts.length - 1); i++) {
+      const result = projectToSegment(point, pts[i], pts[i + 1]);
+      if (result.distance < best.distance) best = { ...result, index: i };
+    }
+    return best;
+  };
+  let best = search(Math.max(0, nav.lastIdx - 5), nav.lastIdx + 300);
+  if (best.distance > OFF_ROUTE_METERS) {
+    const full = search(0, pts.length);
+    if (full.distance <= REJOIN_METERS) best = full;
+  }
+  return best;
+}
+
+function findNextStep(along) {
+  for (let i = 0; i < nav.steps.length; i++) {
+    const step = nav.steps[i];
+    if (step.type === 11) continue;
+    const distance = nav.cum[step.startIdx] - along;
+    if (distance > 5 || step.type === 10) return { step, index: i, distance: Math.max(0, distance) };
+  }
+  return null;
+}
+
+function updateUserMarker(point, accuracy) {
+  navLayer.clearLayers();
+  L.circle(point, { radius: accuracy, color: '#0b6e99', weight: 1, fillOpacity: 0.1 }).addTo(navLayer);
+  L.circleMarker(point, { radius: 9, color: '#fff', weight: 3, fillColor: '#0b6e99', fillOpacity: 1 }).addTo(navLayer);
+}
+
+function renderBanner(next) {
+  const { text, street } = describeStep(next.step);
+  $('navIcon').textContent = TURN_ICON[next.step.type] || '↑';
+  $('navDist').textContent = formatDistance(next.distance);
+  $('navInstr').textContent = capitalize(text) + (street ? ` · ${street}` : '');
+}
+
+function maybeAnnounce(next) {
+  const { text, street } = describeStep(next.step);
+  const isArrival = next.step.type === 10;
+  for (const threshold of ANNOUNCE_AT) {
+    const key = `${next.index}:${threshold}`;
+    if (next.distance <= threshold && !nav.announced.has(key)) {
+      ANNOUNCE_AT.filter((t) => t >= threshold).forEach((t) => nav.announced.add(`${next.index}:${t}`));
+      const streetPart = street ? `, ${street}` : '';
+      if (isArrival) {
+        speak(next.distance > 100 ? `${spokenDistance(next.distance)} sonra varış noktasına ulaşacaksınız` : 'Varış noktasına ulaşmak üzeresiniz');
+      } else if (next.distance <= 100) {
+        speak(`${capitalize(text)}${streetPart}`);
+      } else {
+        speak(`${spokenDistance(next.distance)} sonra ${text}${streetPart}`);
+      }
+      break;
+    }
+  }
+}
+
+function onPosition(position) {
+  if (!nav.active || nav.arrived) return;
+  const { latitude, longitude, accuracy } = position.coords;
+  const point = [latitude, longitude];
+  nav.lastPos = point;
+  updateUserMarker(point, accuracy);
+  if (nav.follow) map.panTo(point, { animate: true });
+  if (accuracy > MAX_ACCURACY_METERS) {
+    setNavNotice('GPS sinyali zayıf, konum doğruluğu düşük.');
+    return;
+  }
+
+  const location = locateOnRoute(point);
+  if (location.distance > OFF_ROUTE_METERS) {
+    nav.offCount += 1;
+    if (nav.offCount >= 3) setNavNotice('Rotadan çıktınız. "Yeniden hesapla"ya basın.');
+    return;
+  }
+  nav.offCount = 0;
+  nav.lastIdx = location.index;
+  setNavNotice('');
+
+  const segmentLength = nav.cum[location.index + 1] - nav.cum[location.index];
+  const along = nav.cum[location.index] + location.t * segmentLength;
+  const remainingMeters = Math.max(0, nav.total - along);
+  const remainingSeconds = nav.duration * (remainingMeters / nav.total);
+  const eta = new Date(Date.now() + remainingSeconds * 1000)
+    .toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+  $('navStats').textContent = `${formatKm(remainingMeters)} km · ${Math.max(1, Math.round(remainingSeconds / 60))} dk · Varış ${eta}`;
+
+  const next = findNextStep(along);
+  if (!next) return;
+  renderBanner(next);
+
+  if (remainingMeters <= 25 || (next.step.type === 10 && next.distance <= 25)) {
+    nav.arrived = true;
+    $('navIcon').textContent = TURN_ICON[10];
+    $('navDist').textContent = 'Vardınız';
+    $('navInstr').textContent = 'Varış noktasına ulaştınız';
+    speak('Varış noktasına ulaştınız');
+    return;
+  }
+
+  if (!nav.introSpoken) {
+    nav.introSpoken = true;
+    const { text } = describeStep(next.step);
+    if (next.step.type !== 10 && next.distance > ANNOUNCE_AT[ANNOUNCE_AT.length - 1]) {
+      speak(`Navigasyon başladı. ${spokenDistance(next.distance)} sonra ${text}`);
+    }
+  }
+  maybeAnnounce(next);
+}
+
+function onPositionError(error) {
+  if (error.code === 1) setNavNotice('Konum izni verilmedi. Tarayıcı ayarlarından izin verin.');
+  else setNavNotice('Konum sinyali alınamıyor.');
+}
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) nav.wakeLock = await navigator.wakeLock.request('screen');
+    else setNavNotice('Ekran kilidi desteklenmiyor. Ekranı açık tutun.');
+  } catch (e) { /* not critical */ }
+}
+
+function startNavigation() {
+  if (!state.lastRoute || !state.lastSteps || !state.lastSteps.length) return setStatus('Önce rota çizin.', true);
+  if (!navigator.geolocation) return setStatus('Bu tarayıcı konum özelliğini desteklemiyor.', true);
+
+  loadNavRoute();
+  nav.active = true;
+  nav.follow = true;
+  nav.introSpoken = false;
+  document.body.classList.add('navigating');
+  $('navBanner').hidden = false;
+  $('navBar').hidden = false;
+  $('navFollowBtn').hidden = true;
+  $('navIcon').textContent = '⌖';
+  $('navDist').textContent = '';
+  $('navInstr').textContent = 'Konum aranıyor...';
+  $('navStats').textContent = '';
+  setNavNotice('');
+  map.setZoom(17);
+  speak('Navigasyon başladı');
+  requestWakeLock();
+  nav.watchId = navigator.geolocation.watchPosition(onPosition, onPositionError, {
+    enableHighAccuracy: true, maximumAge: 1000, timeout: 20000,
+  });
+}
+
+function stopNavigation() {
+  nav.active = false;
+  if (nav.watchId !== null) navigator.geolocation.clearWatch(nav.watchId);
+  nav.watchId = null;
+  try { if (nav.wakeLock) nav.wakeLock.release(); } catch (e) { /* ignore */ }
+  nav.wakeLock = null;
+  try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+  navLayer.clearLayers();
+  document.body.classList.remove('navigating');
+  $('navBanner').hidden = true;
+  $('navBar').hidden = true;
+}
+
+async function recalculateFromHere() {
+  if (!nav.lastPos) return setNavNotice('Konum henüz alınamadı.');
+  state.start = { lat: nav.lastPos[0], lng: nav.lastPos[1] };
+  renderPoints();
+  setNavNotice('Yeni rota hesaplanıyor...');
+  const ok = await planRoute({ fit: false });
+  if (ok && nav.active) {
+    loadNavRoute();
+    setNavNotice('Yeni rota hazır.');
+    speak('Yeni rota hesaplandı');
+  }
+}
+
+map.on('dragstart', () => {
+  if (!nav.active) return;
+  nav.follow = false;
+  $('navFollowBtn').hidden = false;
+});
+
+$('navBtn').addEventListener('click', startNavigation);
+$('navStopBtn').addEventListener('click', stopNavigation);
+$('navRerouteBtn').addEventListener('click', recalculateFromHere);
+$('navFollowBtn').addEventListener('click', () => {
+  nav.follow = true;
+  $('navFollowBtn').hidden = true;
+  if (nav.lastPos) map.panTo(nav.lastPos);
+});
+$('navVoiceBtn').addEventListener('click', () => {
+  nav.voiceOn = !nav.voiceOn;
+  $('navVoiceBtn').setAttribute('aria-pressed', String(nav.voiceOn));
+  $('navVoiceBtn').textContent = nav.voiceOn ? 'Ses: açık' : 'Ses: kapalı';
+  if (!nav.voiceOn && 'speechSynthesis' in window) speechSynthesis.cancel();
+});
+document.addEventListener('visibilitychange', () => {
+  if (nav.active && document.visibilityState === 'visible') requestWakeLock();
+});
 
 // ---------- Hand the route over to Google Maps ----------
 $('gmapsBtn').addEventListener('click', () => {
