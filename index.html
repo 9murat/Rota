@@ -77,6 +77,9 @@
   .navStats { font-weight: 700; font-size: 1.15rem; }
   .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; }
   .navButtons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .navBar { max-height: 55vh; overflow-y: auto; }
+  .navZonePanel { display: grid; gap: 8px; }
+  .navZonePanel[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -85,6 +88,7 @@
 <div class="top">
   <input id="destQuery" type="search" placeholder="Varış adresi ara" enterkeyhint="search" aria-label="Varış adresi">
   <button id="searchBtn" type="button">Ara</button>
+  <button id="destPasteBtn" type="button">Yapıştır</button>
   <ul id="results" hidden></ul>
 </div>
 
@@ -155,7 +159,18 @@
 <div class="navBar" id="navBar" hidden>
   <p class="navNotice" id="navNotice" role="status" aria-live="polite"></p>
   <div class="navStats" id="navStats"></div>
+  <div class="navZonePanel" id="navZonePanel" hidden>
+    <div class="row">
+      <input id="navZoneInput" type="text" placeholder="Koordinat veya Google Maps linki" aria-label="Çevirme konumu">
+      <button id="navZoneAddBtn" type="button" style="flex:0 0 auto">Ekle</button>
+    </div>
+    <div class="row">
+      <button id="navZonePickBtn" type="button">Haritadan seç</button>
+      <button id="navZoneCloseBtn" type="button">Kapat</button>
+    </div>
+  </div>
   <div class="navButtons">
+    <button id="navZoneBtn" type="button">Çevirme ekle</button>
     <button id="navFollowBtn" type="button" hidden>Takip et</button>
     <button id="navVoiceBtn" type="button" aria-pressed="true">Ses: açık</button>
     <button id="navRerouteBtn" type="button">Yeniden hesapla</button>
@@ -178,6 +193,7 @@ const OFF_ROUTE_METERS = 60;      // farther than this from the route counts as 
 const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the route
 const MAX_ACCURACY_METERS = 80;   // ignore GPS fixes worse than this
 const ANNOUNCE_AT = [80, 300];    // voice announcement distances (ascending)
+const REROUTE_COOLDOWN_MS = 20000; // minimum time between automatic reroutes (saves API quota)
 
 // ---------- State ----------
 const state = {
@@ -194,6 +210,7 @@ const nav = {
   active: false, watchId: null, route: [], cum: [], steps: [], total: 1, duration: 0,
   lastIdx: 0, offCount: 0, follow: true, voiceOn: true, announced: new Set(),
   arrived: false, introSpoken: false, wakeLock: null, lastPos: null,
+  rerouting: false, lastRerouteAt: 0, pickZone: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -376,8 +393,15 @@ function removeZone(id) {
 
 // ---------- Map interactions ----------
 map.on('click', (event) => {
-  if (nav.active) return;
   const { lat, lng } = event.latlng;
+  if (nav.active) {
+    if (nav.pickZone) {
+      nav.pickZone = false;
+      setNavNotice('');
+      addZoneDuringNavigation(lat, lng);
+    }
+    return;
+  }
   if (state.tapMode === 'zone') addZone(lat, lng);
   else if (state.tapMode === 'start') { state.start = { lat, lng }; renderPoints(); }
   else { state.dest = { lat, lng }; renderPoints(); }
@@ -492,6 +516,26 @@ function showResults(features) {
 }
 
 $('searchBtn').addEventListener('click', searchDestination);
+
+// Paste from clipboard: coordinates/links set the destination directly, plain text is searched as an address.
+async function pasteDestination() {
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text) return setStatus('Pano boş. Önce adresi kopyalayın.', true);
+    const result = readLocationText(text);
+    if (result.point) {
+      state.dest = result.point;
+      renderPoints();
+      map.setView([result.point.lat, result.point.lng], 14);
+      return setStatus('Varış noktası panodan alındı.');
+    }
+    $('destQuery').value = text;
+    searchDestination();
+  } catch (e) {
+    setStatus('Panoya erişilemedi. Arama kutusuna uzun basıp yapıştırabilirsiniz.', true);
+  }
+}
+$('destPasteBtn').addEventListener('click', pasteDestination);
 $('destQuery').addEventListener('keydown', (event) => { if (event.key === 'Enter') searchDestination(); });
 
 // ---------- Routing (OpenRouteService directions) ----------
@@ -743,7 +787,10 @@ function onPosition(position) {
   const location = locateOnRoute(point);
   if (location.distance > OFF_ROUTE_METERS) {
     nav.offCount += 1;
-    if (nav.offCount >= 3) setNavNotice('Rotadan çıktınız. "Yeniden hesapla"ya basın.');
+    if (nav.offCount >= 3) {
+      if (Date.now() - nav.lastRerouteAt > REROUTE_COOLDOWN_MS) recalculateFromHere({ auto: true });
+      else setNavNotice('Rotadan çıktınız.');
+    }
     return;
   }
   nav.offCount = 0;
@@ -824,6 +871,8 @@ function stopNavigation() {
   nav.watchId = null;
   try { if (nav.wakeLock) nav.wakeLock.release(); } catch (e) { /* ignore */ }
   nav.wakeLock = null;
+  nav.pickZone = false;
+  $('navZonePanel').hidden = true;
   try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
   navLayer.clearLayers();
   document.body.classList.remove('navigating');
@@ -831,17 +880,47 @@ function stopNavigation() {
   $('navBar').hidden = true;
 }
 
-async function recalculateFromHere() {
+async function recalculateFromHere(options = {}) {
+  if (nav.rerouting) return;
   if (!nav.lastPos) return setNavNotice('Konum henüz alınamadı.');
+  nav.rerouting = true;
+  nav.lastRerouteAt = Date.now();
   state.start = { lat: nav.lastPos[0], lng: nav.lastPos[1] };
   renderPoints();
-  setNavNotice('Yeni rota hesaplanıyor...');
-  const ok = await planRoute({ fit: false });
-  if (ok && nav.active) {
-    loadNavRoute();
-    setNavNotice('Yeni rota hazır.');
-    speak('Yeni rota hesaplandı');
+  setNavNotice(options.auto ? 'Rotadan çıktınız, yeni rota hesaplanıyor...' : 'Yeni rota hesaplanıyor...');
+  if (options.auto) speak('Rotadan çıktınız, yeni rota hesaplanıyor');
+  try {
+    const ok = await planRoute({ fit: false });
+    if (ok && nav.active) {
+      loadNavRoute();
+      setNavNotice('Yeni rota hazır.');
+      speak('Yeni rota hazır');
+    }
+  } finally {
+    nav.rerouting = false;
   }
+}
+
+// Turns pasted text (coordinates or a Google Maps link) into a point.
+function readLocationText(text) {
+  if (!text || !text.trim()) return { error: 'Önce bir koordinat veya link yapıştırın.' };
+  if (/goo\.gl|maps\.app/i.test(text)) return { error: 'Kısa linkler desteklenmiyor. Uzun linki veya koordinatı yapıştırın.' };
+  let point = null;
+  try { point = parseLocation(text); } catch (e) { point = null; }
+  return point ? { point } : { error: 'Konum anlaşılamadı veya İstanbul dışında.' };
+}
+
+// Adds a checkpoint while navigating; the route is recalculated only if the remaining route passes through it.
+async function addZoneDuringNavigation(lat, lng) {
+  addZone(lat, lng);
+  const zone = state.zones[state.zones.length - 1];
+  const remaining = nav.route.slice(Math.max(0, nav.lastIdx));
+  if (!routeHitsZone(remaining, zone)) {
+    setNavNotice('Çevirme noktası eklendi. Mevcut rota bu noktaya uğramıyor.');
+    return;
+  }
+  speak('Çevirme noktası eklendi, rota yenileniyor');
+  await recalculateFromHere();
 }
 
 map.on('dragstart', () => {
@@ -851,6 +930,22 @@ map.on('dragstart', () => {
 });
 
 $('navBtn').addEventListener('click', startNavigation);
+$('navZoneBtn').addEventListener('click', () => { $('navZonePanel').hidden = !$('navZonePanel').hidden; });
+$('navZoneCloseBtn').addEventListener('click', () => { $('navZonePanel').hidden = true; });
+$('navZoneAddBtn').addEventListener('click', async () => {
+  const result = readLocationText($('navZoneInput').value);
+  if (result.error) return setNavNotice(result.error);
+  $('navZoneInput').value = '';
+  $('navZonePanel').hidden = true;
+  await addZoneDuringNavigation(result.point.lat, result.point.lng);
+});
+$('navZonePickBtn').addEventListener('click', () => {
+  nav.pickZone = true;
+  nav.follow = false;
+  $('navFollowBtn').hidden = false;
+  $('navZonePanel').hidden = true;
+  setNavNotice('Haritada çevirme noktasına dokunun.');
+});
 $('navStopBtn').addEventListener('click', stopNavigation);
 $('navRerouteBtn').addEventListener('click', recalculateFromHere);
 $('navFollowBtn').addEventListener('click', () => {
