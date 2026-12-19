@@ -188,7 +188,7 @@ const ORS_GEOCODE_URL = 'https://api.heigit.org/pelias/v1/search';
 const ISTANBUL_CENTER = [41.0082, 28.9784];
 const ISTANBUL_BOUNDS = { minLat: 40.7, maxLat: 41.7, minLng: 27.9, maxLng: 30.0 };
 const STORAGE_KEYS = { zones: 'routeAssistant.zones.v1', apiKey: 'routeAssistant.orsKey.v1' };
-const MAX_YANDEX_VIA_POINTS = 5;  // intermediate points sent to Yandex Navigator
+const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
 const OFF_ROUTE_METERS = 60;      // farther than this from the route counts as off-route
 const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the route
@@ -1011,7 +1011,7 @@ document.addEventListener('visibilitychange', () => {
   if (nav.active && document.visibilityState === 'visible') requestWakeLock();
 });
 
-// ---------- Hand the route over to Yandex Navigator ----------
+// ---------- Hand the route over to Yandex Maps (yandex.com.tr/maps) ----------
 // Picks the points that best describe the route's shape (Ramer-Douglas-Peucker style),
 // so Yandex follows our avoiding route instead of choosing its own way through a checkpoint.
 function pickShapePoints(points, maxPoints) {
@@ -1033,28 +1033,21 @@ function pickShapePoints(points, maxPoints) {
   return keep.slice(1, -1).map((i) => points[i]);
 }
 
-function buildYandexNaviQuery(start, dest, viaPoints, useCurrentLocation) {
-  const fmt = (n) => n.toFixed(6);
-  const params = [];
-  // Without lat_from/lon_from, Navigator starts from its own GPS position.
-  if (!useCurrentLocation) params.push(`lat_from=${fmt(start.lat)}`, `lon_from=${fmt(start.lng)}`);
-  params.push(`lat_to=${fmt(dest.lat)}`, `lon_to=${fmt(dest.lng)}`);
-  viaPoints.forEach((point, i) => params.push(`lat_via_${i}=${fmt(point[0])}`, `lon_via_${i}=${fmt(point[1])}`));
-  return params.join('&');
+// rtext format (Yandex docs): lat,lon~lat,lon~... An empty first point means "my current location".
+function buildYandexMapsUrl(start, dest, viaPoints, useCurrentLocation) {
+  const fmt = (lat, lng) => `${lat.toFixed(6)},${lng.toFixed(6)}`;
+  const points = [
+    useCurrentLocation ? '' : fmt(start.lat, start.lng),
+    ...viaPoints.map((point) => fmt(point[0], point[1])),
+    fmt(dest.lat, dest.lng),
+  ];
+  return `https://yandex.com.tr/maps/?rtext=${points.join('~')}&rtt=auto`;
 }
 
 $('yandexBtn').addEventListener('click', () => {
   if (!state.lastRoute || !state.start || !state.dest) return;
   const via = pickShapePoints(state.lastRoute, MAX_YANDEX_VIA_POINTS);
-  const query = buildYandexNaviQuery(state.start, state.dest, via, state.startIsGps);
-  const isAndroid = /android/i.test(navigator.userAgent);
-  if (isAndroid) {
-    // Android intent link: opens Yandex Navigator, or the Play Store page if it is not installed.
-    const store = encodeURIComponent('https://play.google.com/store/apps/details?id=ru.yandex.yandexnavi');
-    window.location.href = `intent://build_route_on_map?${query}#Intent;scheme=yandexnavi;package=ru.yandex.yandexnavi;S.browser_fallback_url=${store};end`;
-  } else {
-    window.location.href = `yandexnavi://build_route_on_map?${query}`;
-  }
+  window.open(buildYandexMapsUrl(state.start, state.dest, via, state.startIsGps), '_blank');
 });
 
 // ---------- Init ----------
