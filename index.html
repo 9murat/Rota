@@ -86,7 +86,7 @@
 <div id="map"></div>
 
 <div class="top">
-  <input id="destQuery" type="search" placeholder="Varış adresi ara" enterkeyhint="search" aria-label="Varış adresi">
+  <input id="destQuery" type="search" placeholder="Çevirme noktası adresi ara" enterkeyhint="search" aria-label="Çevirme noktası adresi ara">
   <button id="searchBtn" type="button">Ara</button>
   <button id="destPasteBtn" type="button">Yapıştır</button>
   <ul id="results" hidden></ul>
@@ -128,7 +128,7 @@
 
     <div class="row">
       <button id="routeBtn" class="primary" type="button">Rota çiz</button>
-      <button id="gmapsBtn" type="button" disabled>Google Maps'te aç</button>
+      <button id="yandexBtn" type="button" disabled>Yandex Navigasyon'da aç</button>
     </div>
     <button id="navBtn" class="primary" type="button" disabled>Navigasyonu başlat</button>
 
@@ -188,7 +188,8 @@ const ORS_GEOCODE_URL = 'https://api.heigit.org/pelias/v1/search';
 const ISTANBUL_CENTER = [41.0082, 28.9784];
 const ISTANBUL_BOUNDS = { minLat: 40.7, maxLat: 41.7, minLng: 27.9, maxLng: 30.0 };
 const STORAGE_KEYS = { zones: 'routeAssistant.zones.v1', apiKey: 'routeAssistant.orsKey.v1' };
-const MAX_GMAPS_WAYPOINTS = 8;
+const MAX_YANDEX_VIA_POINTS = 5;  // intermediate points sent to Yandex Navigator
+const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
 const OFF_ROUTE_METERS = 60;      // farther than this from the route counts as off-route
 const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the route
 const MAX_ACCURACY_METERS = 80;   // ignore GPS fixes worse than this
@@ -199,6 +200,7 @@ const REROUTE_COOLDOWN_MS = 20000; // minimum time between automatic reroutes (s
 const state = {
   zones: [],          // { id, lat, lng, radius, expiresAt }
   start: null,        // { lat, lng }
+  startIsGps: false,  // true while the start point comes from the phone's GPS
   dest: null,
   tapMode: 'zone',    // 'zone' | 'start' | 'dest'
   lastRoute: null,    // latlngs of the last avoiding route
@@ -403,7 +405,7 @@ map.on('click', (event) => {
     return;
   }
   if (state.tapMode === 'zone') addZone(lat, lng);
-  else if (state.tapMode === 'start') { state.start = { lat, lng }; renderPoints(); }
+  else if (state.tapMode === 'start') { state.start = { lat, lng }; state.startIsGps = false; renderPoints(); }
   else { state.dest = { lat, lng }; renderPoints(); }
 });
 
@@ -414,6 +416,7 @@ $('modeButtons').addEventListener('click', (event) => {
   document.querySelectorAll('#modeButtons button').forEach((b) => {
     b.setAttribute('aria-pressed', String(b === button));
   });
+  updateSearchUi();
 });
 
 $('handle').addEventListener('click', () => {
@@ -423,19 +426,36 @@ $('handle').addEventListener('click', () => {
   $('handle').textContent = collapsed ? 'Paneli aç' : 'Paneli küçült';
 });
 
+function getGpsPosition(options) {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('unsupported'));
+    navigator.geolocation.getCurrentPosition(resolve, reject, options);
+  });
+}
+
+// Uses the phone's current location as the start point. Returns true on success.
+async function useGpsAsStart({ recenter = true, quiet = false } = {}) {
+  try {
+    const position = await getGpsPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
+    state.start = { lat: position.coords.latitude, lng: position.coords.longitude };
+    state.startIsGps = true;
+    renderPoints();
+    if (recenter) map.setView([state.start.lat, state.start.lng], 14);
+    if (!quiet) setStatus('Başlangıç noktası konumunuz olarak ayarlandı.');
+    return true;
+  } catch (error) {
+    if (!quiet) {
+      setStatus(error && error.code === 1
+        ? 'Konum izni verilmedi. Tarayıcı ayarlarından izin verin veya başlangıcı haritadan seçin.'
+        : 'Konum alınamadı. Başlangıcı haritadan seçebilirsiniz.', true);
+    }
+    return false;
+  }
+}
+
 $('gpsBtn').addEventListener('click', () => {
-  if (!navigator.geolocation) return setStatus('Bu tarayıcı konum özelliğini desteklemiyor.', true);
   setStatus('Konum alınıyor...');
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      state.start = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-      renderPoints();
-      map.setView([state.start.lat, state.start.lng], 14);
-      setStatus('Başlangıç noktası konumunuz olarak ayarlandı.');
-    },
-    () => setStatus('Konum alınamadı. Tarayıcıda konum iznini verin.', true),
-    { enableHighAccuracy: true, timeout: 15000 }
-  );
+  useGpsAsStart();
 });
 
 $('pasteBtn').addEventListener('click', () => {
@@ -457,6 +477,39 @@ $('saveKeyBtn').addEventListener('click', () => {
   storageSet(STORAGE_KEYS.apiKey, $('apiKey').value.trim());
   setStatus('Anahtar kaydedildi.');
 });
+
+// ---------- Search box follows the selected mode (checkpoint / start / destination) ----------
+const SEARCH_LABELS = {
+  zone: 'Çevirme noktası adresi ara',
+  start: 'Başlangıç adresi ara',
+  dest: 'Varış adresi ara',
+};
+
+function updateSearchUi() {
+  const label = SEARCH_LABELS[state.tapMode];
+  $('destQuery').placeholder = label;
+  $('destQuery').setAttribute('aria-label', label);
+}
+
+// Applies a found or pasted location according to the mode selected in the bottom panel.
+function applyLocation(lat, lng) {
+  if (state.tapMode === 'zone') {
+    addZone(lat, lng);
+    map.setView([lat, lng], 15);
+    setStatus('Çevirme noktası eklendi.');
+  } else if (state.tapMode === 'start') {
+    state.start = { lat, lng };
+    state.startIsGps = false;
+    renderPoints();
+    map.setView([lat, lng], 14);
+    setStatus('Başlangıç noktası ayarlandı.');
+  } else {
+    state.dest = { lat, lng };
+    renderPoints();
+    map.setView([lat, lng], 14);
+    setStatus('Varış noktası ayarlandı.');
+  }
+}
 
 // ---------- Destination search (OpenRouteService geocoding) ----------
 async function searchDestination() {
@@ -493,7 +546,7 @@ function showResults(features) {
   const list = $('results');
   list.textContent = '';
   if (!features.length) {
-    setStatus('Adres bulunamadı. Haritaya dokunup "Varış" modunda da seçebilirsiniz.', true);
+    setStatus('Adres bulunamadı. Haritaya dokunarak da seçebilirsiniz.', true);
     list.hidden = true;
     return;
   }
@@ -504,9 +557,7 @@ function showResults(features) {
     button.type = 'button';
     button.textContent = feature.properties.label;
     button.addEventListener('click', () => {
-      state.dest = { lat, lng };
-      renderPoints();
-      map.setView([lat, lng], 14);
+      applyLocation(lat, lng);
       list.hidden = true;
     });
     li.appendChild(button);
@@ -523,12 +574,7 @@ async function pasteDestination() {
     const text = (await navigator.clipboard.readText()).trim();
     if (!text) return setStatus('Pano boş. Önce adresi kopyalayın.', true);
     const result = readLocationText(text);
-    if (result.point) {
-      state.dest = result.point;
-      renderPoints();
-      map.setView([result.point.lat, result.point.lng], 14);
-      return setStatus('Varış noktası panodan alındı.');
-    }
+    if (result.point) return applyLocation(result.point.lat, result.point.lng);
     $('destQuery').value = text;
     searchDestination();
   } catch (e) {
@@ -604,6 +650,7 @@ async function planRoute(options = {}) {
   const routeBtn = $('routeBtn');
   routeBtn.disabled = true;
   setStatus('Rota hesaplanıyor...');
+  if (state.startIsGps && !nav.active) await useGpsAsStart({ recenter: false, quiet: true });
 
   const coordinates = [[state.start.lng, state.start.lat], [state.dest.lng, state.dest.lat]];
   const avoidHighways = $('avoidHighways').checked;
@@ -622,7 +669,7 @@ async function planRoute(options = {}) {
     state.lastRoute = safe.latlngs;
     state.lastSteps = safe.steps;
     state.lastDuration = safe.duration;
-    $('gmapsBtn').disabled = false;
+    $('yandexBtn').disabled = false;
 
     const hits = state.zones.filter((zone) => routeHitsZone(normal.latlngs, zone)).length;
     const extra = formatMin(safe.duration) - formatMin(normal.duration);
@@ -886,6 +933,7 @@ async function recalculateFromHere(options = {}) {
   nav.rerouting = true;
   nav.lastRerouteAt = Date.now();
   state.start = { lat: nav.lastPos[0], lng: nav.lastPos[1] };
+  state.startIsGps = true;
   renderPoints();
   setNavNotice(options.auto ? 'Rotadan çıktınız, yeni rota hesaplanıyor...' : 'Yeni rota hesaplanıyor...');
   if (options.auto) speak('Rotadan çıktınız, yeni rota hesaplanıyor');
@@ -963,27 +1011,58 @@ document.addEventListener('visibilitychange', () => {
   if (nav.active && document.visibilityState === 'visible') requestWakeLock();
 });
 
-// ---------- Hand the route over to Google Maps ----------
-$('gmapsBtn').addEventListener('click', () => {
-  if (!state.lastRoute || !state.start || !state.dest) return;
-  const points = state.lastRoute;
-  const waypoints = [];
-  for (let i = 1; i <= MAX_GMAPS_WAYPOINTS; i++) {
-    const p = points[Math.floor((i * (points.length - 1)) / (MAX_GMAPS_WAYPOINTS + 1))];
-    waypoints.push(`${p[0].toFixed(5)},${p[1].toFixed(5)}`);
+// ---------- Hand the route over to Yandex Navigator ----------
+// Picks the points that best describe the route's shape (Ramer-Douglas-Peucker style),
+// so Yandex follows our avoiding route instead of choosing its own way through a checkpoint.
+function pickShapePoints(points, maxPoints) {
+  if (points.length <= 2 || maxPoints <= 0) return [];
+  const keep = [0, points.length - 1];
+  while (keep.length - 2 < maxPoints) {
+    let bestIndex = -1;
+    let bestDistance = 0;
+    for (let k = 0; k < keep.length - 1; k++) {
+      for (let i = keep[k] + 1; i < keep[k + 1]; i++) {
+        const d = distanceToSegmentMeters(points[i], points[keep[k]], points[keep[k + 1]]);
+        if (d > bestDistance) { bestDistance = d; bestIndex = i; }
+      }
+    }
+    if (bestIndex < 0 || bestDistance < MIN_VIA_DEVIATION_METERS) break;
+    keep.push(bestIndex);
+    keep.sort((x, y) => x - y);
   }
-  const url = 'https://www.google.com/maps/dir/?api=1'
-    + `&origin=${state.start.lat},${state.start.lng}`
-    + `&destination=${state.dest.lat},${state.dest.lng}`
-    + `&waypoints=${encodeURIComponent(waypoints.join('|'))}`
-    + '&travelmode=driving';
-  window.open(url, '_blank');
+  return keep.slice(1, -1).map((i) => points[i]);
+}
+
+function buildYandexNaviQuery(start, dest, viaPoints, useCurrentLocation) {
+  const fmt = (n) => n.toFixed(6);
+  const params = [];
+  // Without lat_from/lon_from, Navigator starts from its own GPS position.
+  if (!useCurrentLocation) params.push(`lat_from=${fmt(start.lat)}`, `lon_from=${fmt(start.lng)}`);
+  params.push(`lat_to=${fmt(dest.lat)}`, `lon_to=${fmt(dest.lng)}`);
+  viaPoints.forEach((point, i) => params.push(`lat_via_${i}=${fmt(point[0])}`, `lon_via_${i}=${fmt(point[1])}`));
+  return params.join('&');
+}
+
+$('yandexBtn').addEventListener('click', () => {
+  if (!state.lastRoute || !state.start || !state.dest) return;
+  const via = pickShapePoints(state.lastRoute, MAX_YANDEX_VIA_POINTS);
+  const query = buildYandexNaviQuery(state.start, state.dest, via, state.startIsGps);
+  const isAndroid = /android/i.test(navigator.userAgent);
+  if (isAndroid) {
+    // Android intent link: opens Yandex Navigator, or the Play Store page if it is not installed.
+    const store = encodeURIComponent('https://play.google.com/store/apps/details?id=ru.yandex.yandexnavi');
+    window.location.href = `intent://build_route_on_map?${query}#Intent;scheme=yandexnavi;package=ru.yandex.yandexnavi;S.browser_fallback_url=${store};end`;
+  } else {
+    window.location.href = `yandexnavi://build_route_on_map?${query}`;
+  }
 });
 
 // ---------- Init ----------
 loadZones();
 renderZones();
 renderPoints();
+updateSearchUi();
+useGpsAsStart();
 $('apiKey').value = storageGet(STORAGE_KEYS.apiKey) || '';
 if (!storageGet(STORAGE_KEYS.apiKey)) $('settings').open = true;
 setInterval(() => { pruneZones(); saveZones(); renderZones(); }, 30000);
