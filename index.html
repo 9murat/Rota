@@ -78,6 +78,8 @@
   .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; }
   .navButtons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .navBar { max-height: 55vh; overflow-y: auto; }
+  .volumeRow { display: grid; gap: 6px; }
+  .volumeRow input[type="range"] { width: 100%; padding: 0; }
   .navZonePanel { display: grid; gap: 8px; }
   .navZonePanel[hidden] { display: none; }
 </style>
@@ -126,6 +128,12 @@
 
     <label class="check"><input id="avoidHighways" type="checkbox"> Otoyollardan kaçın</label>
 
+    <div class="volumeRow">
+      <label for="sheetVolume">Navigasyon sesi: <span id="sheetVolumeText">100%</span></label>
+      <input id="sheetVolume" type="range" min="0" max="100" step="10" value="100">
+      <button id="sheetVoiceTestBtn" type="button">Sesi dene</button>
+    </div>
+
     <div class="row">
       <button id="routeBtn" class="primary" type="button">Rota çiz</button>
       <button id="yandexBtn" type="button" disabled>Yandex Navigasyon'da aç</button>
@@ -169,10 +177,15 @@
       <button id="navZoneCloseBtn" type="button">Kapat</button>
     </div>
   </div>
+  <div class="volumeRow">
+    <label for="navVolume">Ses seviyesi: <span id="navVolumeText">100%</span></label>
+    <input id="navVolume" type="range" min="0" max="100" step="10" value="100">
+  </div>
   <div class="navButtons">
     <button id="navZoneBtn" type="button">Çevirme ekle</button>
     <button id="navFollowBtn" type="button" hidden>Takip et</button>
     <button id="navVoiceBtn" type="button" aria-pressed="true">Ses: açık</button>
+    <button id="navVoiceTestBtn" type="button">Sesi dene</button>
     <button id="navRerouteBtn" type="button">Yeniden hesapla</button>
     <button id="navStopBtn" type="button" class="danger">Bitir</button>
   </div>
@@ -187,7 +200,11 @@ const ORS_DIRECTIONS_URL = 'https://api.heigit.org/openrouteservice/v2/direction
 const ORS_GEOCODE_URL = 'https://api.heigit.org/pelias/v1/search';
 const ISTANBUL_CENTER = [41.0082, 28.9784];
 const ISTANBUL_BOUNDS = { minLat: 40.7, maxLat: 41.7, minLng: 27.9, maxLng: 30.0 };
-const STORAGE_KEYS = { zones: 'routeAssistant.zones.v1', apiKey: 'routeAssistant.orsKey.v1' };
+const STORAGE_KEYS = {
+  zones: 'routeAssistant.zones.v1',
+  apiKey: 'routeAssistant.orsKey.v1',
+  volume: 'routeAssistant.volume.v1',
+};
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
 const OFF_ROUTE_METERS = 60;      // farther than this from the route counts as off-route
@@ -212,7 +229,7 @@ const nav = {
   active: false, watchId: null, route: [], cum: [], steps: [], total: 1, duration: 0,
   lastIdx: 0, offCount: 0, follow: true, voiceOn: true, announced: new Set(),
   arrived: false, introSpoken: false, wakeLock: null, lastPos: null,
-  rerouting: false, lastRerouteAt: 0, pickZone: false,
+  rerouting: false, lastRerouteAt: 0, pickZone: false, volume: 1,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -739,6 +756,7 @@ function speak(text) {
   try {
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = 'tr-TR';
+    utterance.volume = nav.volume; // 0..1 (1 = the maximum the browser allows)
     const voice = speechSynthesis.getVoices().find((v) => v.lang && v.lang.toLowerCase().startsWith('tr'));
     if (voice) utterance.voice = voice;
     speechSynthesis.cancel();
@@ -983,6 +1001,26 @@ map.on('dragstart', () => {
   $('navFollowBtn').hidden = false;
 });
 
+// ---------- Voice volume ----------
+function setVolume(percent, save = true) {
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  nav.volume = clamped / 100;
+  ['navVolume', 'sheetVolume'].forEach((id) => { $(id).value = String(clamped); });
+  ['navVolumeText', 'sheetVolumeText'].forEach((id) => { $(id).textContent = `${clamped}%`; });
+  if (save) storageSet(STORAGE_KEYS.volume, String(clamped));
+}
+
+function testVoice() {
+  if (!nav.voiceOn) return setStatus('Ses kapalı. "Ses: kapalı" düğmesine basarak açın.', true);
+  speak('Ses denemesi. 300 metre sonra sağa dönün.');
+}
+
+['navVolume', 'sheetVolume'].forEach((id) => {
+  $(id).addEventListener('input', (event) => setVolume(event.target.value));
+  $(id).addEventListener('change', testVoice);
+});
+['navVoiceTestBtn', 'sheetVoiceTestBtn'].forEach((id) => $(id).addEventListener('click', testVoice));
+
 $('navBtn').addEventListener('click', startNavigation);
 $('navZoneBtn').addEventListener('click', () => { $('navZonePanel').hidden = !$('navZonePanel').hidden; });
 $('navZoneCloseBtn').addEventListener('click', () => { $('navZonePanel').hidden = true; });
@@ -1061,6 +1099,10 @@ loadZones();
 renderZones();
 renderPoints();
 updateSearchUi();
+{
+  const savedVolume = storageGet(STORAGE_KEYS.volume);
+  setVolume(savedVolume === null ? 100 : savedVolume, false);
+}
 useGpsAsStart();
 $('apiKey').value = storageGet(STORAGE_KEYS.apiKey) || '';
 if (!storageGet(STORAGE_KEYS.apiKey)) $('settings').open = true;
