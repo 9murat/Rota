@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yandex Test</title>
+<style>
+  :root { --ink: #14213d; --line: #d9dee7; --route: #0b6e99; box-sizing: border-box; }
+  *, *::before, *::after { box-sizing: inherit; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
+  #panel { padding: 10px; display: grid; gap: 8px; }
+  .row { display: flex; gap: 8px; }
+  .row > input { flex: 1; min-width: 0; }
+  input, button { font: inherit; min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: #fff; color: var(--ink); }
+  button { font-weight: 600; cursor: pointer; }
+  button.primary { background: var(--route); color: #fff; border-color: var(--route); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .hint { margin: 0; color: #5b6577; font-size: .9rem; }
+  #map { height: 50vh; width: 100%; }
+  pre { white-space: pre-wrap; margin: 0; padding: 10px; font-size: .9rem; line-height: 1.4; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <div class="row">
+    <input id="key" type="password" placeholder="Yandex API anahtarı" autocomplete="off" aria-label="Yandex API anahtarı">
+    <button id="load" class="primary" type="button">Yükle</button>
+  </div>
+  <div class="row">
+    <input id="query" type="search" value="Marmara Park" placeholder="Yer ara" aria-label="Yer ara">
+    <button id="search" type="button" disabled>Ara</button>
+  </div>
+  <p class="hint">Haritaya iki kez dokunun: ilk dokunuş başlangıç, ikincisi varış. Yandex rotayı çizer. Üçüncü dokunuş yeniden başlatır.</p>
+</div>
+<div id="map"></div>
+<pre id="log">Önce anahtarınızı yapıştırıp Yükle'ye basın.</pre>
+
+<script>
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const KEY_STORAGE = 'yandexTest.key';
+const ISTANBUL_WEST = [41.03, 28.65];
+const BOUNDS = [[40.8, 28.2], [41.3, 29.3]]; // southwest, northeast corner used to prefer Istanbul results
+
+let map = null;
+let points = [];
+let route = null;
+let firstMark = null;
+
+function log(message) {
+  $('log').textContent = `${message}\n\n${$('log').textContent}`;
+}
+
+try { $('key').value = localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { /* storage may be unavailable */ }
+
+$('load').addEventListener('click', () => {
+  const key = $('key').value.trim();
+  if (!key) return log('Anahtarı yapıştırın.');
+  try { localStorage.setItem(KEY_STORAGE, key); } catch (e) { /* ignore */ }
+
+  $('load').disabled = true;
+  const script = document.createElement('script');
+  script.src = `https://api-maps.yandex.ru/2.1/?apikey=${encodeURIComponent(key)}&lang=tr_TR`;
+  script.onload = () => ymaps.ready(initMap);
+  script.onerror = () => {
+    $('load').disabled = false;
+    log('Yandex betiği yüklenemedi. İnternet bağlantısını ve anahtarı kontrol edin.');
+  };
+  document.head.appendChild(script);
+});
+
+function initMap() {
+  // "searchControl" is Yandex's own search box: it searches addresses and places (organizations).
+  map = new ymaps.Map('map', { center: ISTANBUL_WEST, zoom: 11, controls: ['zoomControl', 'searchControl'] });
+  $('search').disabled = false;
+  log('Harita yüklendi. Üstteki Yandex arama kutusunu ve aşağıdaki Ara düğmesini deneyin.');
+
+  map.events.add('click', onMapClick);
+}
+
+// Our own search through the Yandex geocoder: shows what it returns and the coordinates.
+$('search').addEventListener('click', async () => {
+  const text = $('query').value.trim();
+  if (!map || !text) return;
+  try {
+    const result = await ymaps.geocode(text, { results: 5, boundedBy: BOUNDS, strictBounds: false });
+    const lines = [];
+    result.geoObjects.each((item) => {
+      const [lat, lng] = item.geometry.getCoordinates();
+      const kind = item.properties.get('metaDataProperty.GeocoderMetaData.kind') || '?';
+      lines.push(`${item.properties.get('name')} | ${item.properties.get('description') || '-'} | ${lat.toFixed(6)}, ${lng.toFixed(6)} | tür: ${kind}`);
+    });
+    log(lines.length ? `ARAMA "${text}":\n${lines.join('\n')}` : `Sonuç yok: "${text}"`);
+  } catch (error) {
+    log(`Arama hatası: ${(error && error.message) || error}`);
+  }
+});
+
+function onMapClick(event) {
+  const coords = event.get('coords');
+  if (points.length >= 2) resetRoute();
+  points.push(coords);
+
+  if (points.length === 1) {
+    firstMark = new ymaps.Placemark(coords, { iconCaption: 'Başlangıç' });
+    map.geoObjects.add(firstMark);
+    log('Başlangıç seçildi. Şimdi varış noktasına dokunun.');
+    return;
+  }
+
+  map.geoObjects.remove(firstMark);
+  route = new ymaps.multiRouter.MultiRoute(
+    { referencePoints: points, params: { routingMode: 'auto', results: 1 } },
+    { boundsAutoApply: true }
+  );
+  map.geoObjects.add(route);
+
+  route.model.events.add('requestsuccess', () => {
+    const active = route.getActiveRoute();
+    if (!active) return log('Rota bulunamadı.');
+    log(`ROTA: ${active.properties.get('distance').text}, ${active.properties.get('duration').text}`);
+  });
+  route.model.events.add('requestfail', (e) => {
+    const error = e.get('error');
+    log(`Rota hatası: ${(error && error.message) || 'bilinmiyor'}`);
+  });
+}
+
+function resetRoute() {
+  points = [];
+  if (route) map.geoObjects.remove(route);
+  if (firstMark) map.geoObjects.remove(firstMark);
+  route = null;
+  firstMark = null;
+}
+</script>
+</body>
+</html>
