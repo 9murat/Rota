@@ -8,149 +8,198 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <style>
   :root {
-    --ink: #14213d;
-    --paper: #f7f8fa;
-    --alert: #d7263d;
-    --route: #0b6e99;
-    --muted: #5b6577;
-    --ok: #1b7f5c;
-    --line: #d9dee7;
+    --ink: #14213d; --muted: #5b6577; --paper: #f1f4f9; --card: #ffffff; --line: #e1e6ef;
+    --route: #0b6e99; --alert: #d7263d; --ok: #1b7f5c;
+    --shadow: 0 6px 22px rgba(20, 33, 61, .18);
     box-sizing: border-box;
   }
+  body.night {
+    --ink: #e8edf7; --muted: #9aa6bd; --paper: #0e1420; --card: #161e30; --line: #2a3550;
+    --route: #2f95c7; --shadow: 0 6px 22px rgba(0, 0, 0, .55);
+  }
   *, *::before, *::after { box-sizing: inherit; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
-  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--paper); }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--paper); -webkit-tap-highlight-color: transparent; }
   #map { position: fixed; inset: 0; }
+  body.night .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.92) contrast(.88); }
+  body.night .leaflet-container { background: #0e1420; }
 
-  .top {
-    position: fixed; z-index: 1000; left: 0; right: 0;
-    top: env(safe-area-inset-top, 0px);
-    padding: 10px; display: flex; gap: 8px; flex-wrap: wrap;
-  }
-  .top input { flex: 1; min-width: 0; }
-  #results { flex-basis: 100%; margin: 0; padding: 0; list-style: none; background: #fff; border-radius: 10px; box-shadow: 0 2px 10px rgba(20,33,61,.25); overflow: hidden; }
-  #results li button { width: 100%; text-align: left; background: #fff; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; color: var(--ink); font-weight: 400; }
-
-  .sheet {
-    position: fixed; z-index: 1000; left: 0; right: 0; bottom: 0;
-    max-height: 62vh; display: flex; flex-direction: column;
-    background: #fff; border-radius: 16px 16px 0 0;
-    box-shadow: 0 -4px 18px rgba(20,33,61,.22);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-  }
-  .sheet.collapsed .body { display: none; }
-  .handle { background: transparent; color: var(--muted); border: 0; font-weight: 500; min-height: 40px; }
-  .body { overflow-y: auto; padding: 0 14px 14px; display: grid; gap: 12px; }
-
-  input, select, button { font: inherit; min-height: 44px; border-radius: 10px; border: 1px solid var(--line); padding: 0 12px; background: #fff; color: var(--ink); }
+  input, select, button { font: inherit; min-height: 46px; border-radius: 12px; border: 1px solid var(--line); padding: 0 12px; background: var(--card); color: var(--ink); }
   button { cursor: pointer; font-weight: 600; }
-  button.primary { background: var(--route); color: #fff; border-color: var(--route); }
+  button.primary { background: var(--route); border-color: var(--route); color: #fff; }
   button.danger { color: var(--alert); }
-  button:disabled { opacity: .5; cursor: not-allowed; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
   :focus-visible { outline: 3px solid var(--route); outline-offset: 2px; }
+  input[type="range"] { width: 100%; padding: 0; }
 
+  /* Search bar */
+  .top { position: fixed; z-index: 1000; left: 0; right: 0; top: env(safe-area-inset-top, 0px); padding: 10px; display: grid; gap: 8px; }
+  .search { display: flex; gap: 8px; padding: 8px; background: var(--card); border-radius: 18px; box-shadow: var(--shadow); }
+  .search input { flex: 1; min-width: 0; border: 0; background: var(--paper); }
+  .search button { padding: 0 14px; }
+  #results { margin: 0; padding: 0; list-style: none; background: var(--card); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+  #results li button { width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; font-weight: 500; }
+
+  /* Floating buttons */
+  .fabs { position: fixed; z-index: 900; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 84px); display: grid; gap: 10px; justify-items: end; }
+  .fab { width: 52px; height: 52px; border-radius: 50%; padding: 0; border: 0; box-shadow: var(--shadow); font-size: 1.6rem; line-height: 1; }
+  .fab-text { width: auto; height: 44px; min-height: 44px; border-radius: 22px; padding: 0 16px; font-size: .9rem; }
+  body.navigating .fabs { top: calc(env(safe-area-inset-top, 0px) + 140px); }
+
+  /* Alerts */
+  .toast { position: fixed; z-index: 1200; left: 12px; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 84px);
+    padding: 14px 16px; border-radius: 16px; font-weight: 700; font-size: 1.1rem; white-space: pre-line;
+    background: var(--ink); color: var(--card); box-shadow: var(--shadow); }
+  .toast.alert { background: var(--alert); color: #fff; }
+  body.navigating .toast { top: calc(env(safe-area-inset-top, 0px) + 140px); }
+
+  /* My location dot */
+  .me-dot { position: relative; }
+  .me-core { position: absolute; inset: 4px; border-radius: 50%; background: #0b6e99; border: 3px solid #fff; box-shadow: 0 1px 5px rgba(0, 0, 0, .45); }
+  .me-pulse { position: absolute; inset: -8px; border-radius: 50%; background: rgba(11, 110, 153, .28); animation: me-pulse 2s ease-out infinite; }
+  @keyframes me-pulse { 0% { transform: scale(.6); opacity: 1; } 100% { transform: scale(1.5); opacity: 0; } }
+
+  /* Bottom sheet */
+  .sheet { position: fixed; z-index: 1000; left: 0; right: 0; bottom: 0; max-height: 64vh; display: flex; flex-direction: column;
+    background: var(--card); border-radius: 22px 22px 0 0; box-shadow: var(--shadow); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .sheet.collapsed .body { display: none; }
+  .handle { background: transparent; border: 0; color: var(--muted); font-size: .8rem; font-weight: 500; min-height: 38px; position: relative; }
+  .handle::before { content: ""; display: block; width: 44px; height: 5px; border-radius: 3px; background: var(--line); margin: 0 auto 4px; }
+  .body { overflow-y: auto; padding: 0 14px 18px; display: grid; gap: 16px; }
+  .group { display: grid; gap: 8px; }
+  .label { margin: 0; font-size: .75rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
+  .hint { margin: 0; color: var(--muted); font-size: .9rem; }
   .row { display: flex; gap: 8px; }
   .row > * { flex: 1; min-width: 0; }
-  .seg button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .row > button[style] { flex: 0 0 auto; }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 4px; background: var(--paper); border-radius: 14px; }
+  .seg button { border: 0; background: transparent; min-height: 42px; }
+  .seg button[aria-pressed="true"] { background: var(--route); color: #fff; }
+  .seg button[data-mode="zone"][aria-pressed="true"] { background: var(--alert); }
   label.check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
   label.check input { min-height: 0; width: 22px; height: 22px; }
-  h2 { font-size: 1rem; margin: 4px 0 0; }
-  .hint { color: var(--muted); font-size: .9rem; margin: 0; }
-  #status { margin: 0; white-space: pre-line; line-height: 1.45; }
-  #status.error { color: var(--alert); }
+  .status { margin: 0; white-space: pre-line; line-height: 1.45; padding: 10px 12px; border-radius: 12px; background: var(--paper); }
+  .status:empty { display: none; }
+  .status.error { color: var(--alert); }
   #zoneList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-  #zoneList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  #zoneList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 12px; background: var(--paper); }
+  #zoneList li.hint { background: transparent; }
   #zoneList button { min-height: 36px; }
-  details summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 600; }
+  details summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 700; }
 
   /* Navigation mode */
   body.navigating .top, body.navigating .sheet { display: none; }
   .navBanner { position: fixed; z-index: 1100; left: 0; right: 0; top: 0; display: flex; gap: 14px; align-items: center;
-    padding: calc(env(safe-area-inset-top, 0px) + 10px) 14px 12px; background: var(--ink); color: #fff; }
-  .navBanner[hidden], .navBar[hidden] { display: none; }
-  .navIcon { font-size: 3rem; line-height: 1; width: 3.5rem; text-align: center; flex: 0 0 auto; }
-  .navDist { font-size: 2rem; font-weight: 700; line-height: 1.1; }
+    padding: calc(env(safe-area-inset-top, 0px) + 12px) 16px 14px; background: #14213d; color: #fff;
+    border-radius: 0 0 22px 22px; box-shadow: var(--shadow); }
+  .navIcon { font-size: 3.2rem; line-height: 1; width: 3.6rem; text-align: center; flex: 0 0 auto; }
+  .navDist { font-size: 2rem; font-weight: 800; line-height: 1.1; }
   .navInstr { font-size: 1.15rem; line-height: 1.3; }
-  .navBar { position: fixed; z-index: 1100; left: 0; right: 0; bottom: 0; display: grid; gap: 10px; background: #fff;
-    border-radius: 16px 16px 0 0; box-shadow: 0 -4px 18px rgba(20,33,61,.22);
-    padding: 12px 14px calc(env(safe-area-inset-bottom, 0px) + 12px); }
-  .navStats { font-weight: 700; font-size: 1.15rem; }
-  .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; }
+  .navBar { position: fixed; z-index: 1100; left: 0; right: 0; bottom: 0; display: grid; gap: 10px; max-height: 55vh; overflow-y: auto;
+    background: var(--card); border-radius: 22px 22px 0 0; box-shadow: var(--shadow);
+    padding: 14px 14px calc(env(safe-area-inset-bottom, 0px) + 14px); }
+  .navStats { font-weight: 800; font-size: 1.15rem; }
+  .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; font-weight: 600; }
   .navButtons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .navBar { max-height: 55vh; overflow-y: auto; }
-  .volumeRow { display: grid; gap: 6px; }
-  .volumeRow input[type="range"] { width: 100%; padding: 0; }
-  .navZonePanel { display: grid; gap: 8px; }
-  .navZonePanel[hidden] { display: none; }
+  .navZonePanel, .volumeRow { display: grid; gap: 8px; }
 </style>
 </head>
 <body>
 <div id="map"></div>
 
 <div class="top">
-  <input id="destQuery" type="search" placeholder="Çevirme noktası adresi ara" enterkeyhint="search" aria-label="Çevirme noktası adresi ara">
-  <button id="searchBtn" type="button">Ara</button>
-  <button id="destPasteBtn" type="button">Yapıştır</button>
+  <div class="search">
+    <input id="destQuery" type="search" placeholder="Çevirme noktası adresi ara" enterkeyhint="search" aria-label="Çevirme noktası adresi ara">
+    <button id="searchBtn" class="primary" type="button">Ara</button>
+    <button id="destPasteBtn" type="button">Yapıştır</button>
+  </div>
   <ul id="results" hidden></ul>
 </div>
+
+<div class="fabs">
+  <button id="locateBtn" class="fab" type="button" aria-label="Konumuma git">⌖</button>
+  <button id="whereBtn" class="fab fab-text" type="button" aria-label="Hangi mahalledeyim">Nerede?</button>
+</div>
+
+<div class="toast" id="toast" role="alert" hidden></div>
 
 <section class="sheet" id="sheet" aria-label="Rota paneli">
   <button class="handle" id="handle" type="button" aria-expanded="true">Paneli küçült</button>
   <div class="body">
-    <div>
-      <p class="hint">Haritaya dokununca ne olsun?</p>
-      <div class="row seg" id="modeButtons">
-        <button type="button" data-mode="zone" aria-pressed="true">Çevirme ekle</button>
+    <div class="group">
+      <p class="label">Haritaya dokununca / aramada</p>
+      <div class="seg" id="modeButtons">
+        <button type="button" data-mode="zone" aria-pressed="true">Çevirme</button>
         <button type="button" data-mode="start" aria-pressed="false">Başlangıç</button>
         <button type="button" data-mode="dest" aria-pressed="false">Varış</button>
       </div>
     </div>
 
-    <button id="gpsBtn" type="button">Konumumu başlangıç yap</button>
-
-    <div class="row">
-      <select id="radius" aria-label="Daire yarıçapı">
-        <option value="200">200 m</option>
-        <option value="300" selected>300 m</option>
-        <option value="500">500 m</option>
-      </select>
-      <select id="ttl" aria-label="Kaç dakika geçerli">
-        <option value="60">60 dk</option>
-        <option value="120" selected>120 dk</option>
-        <option value="180">180 dk</option>
-      </select>
+    <div class="group" id="zoneGroup">
+      <p class="label">Çevirme noktası ayarı</p>
+      <input id="zoneName" type="text" placeholder="Nokta adı (örn. Logo Konutları)" aria-label="Çevirme noktası adı" autocomplete="off">
+      <div class="row">
+        <select id="radius" aria-label="Daire yarıçapı">
+          <option value="200">200 m</option>
+          <option value="300" selected>300 m</option>
+          <option value="500">500 m</option>
+        </select>
+        <select id="ttl" aria-label="Kaç dakika geçerli">
+          <option value="60">60 dk</option>
+          <option value="120">120 dk</option>
+          <option value="180">180 dk</option>
+          <option value="540" selected>540 dk (9 saat)</option>
+        </select>
+      </div>
     </div>
 
-    <div class="row">
-      <input id="pasteInput" type="text" placeholder="Koordinat veya Google Maps linki yapıştır" aria-label="Çevirme konumu yapıştır">
-      <button id="pasteBtn" type="button" style="flex:0 0 auto">Ekle</button>
+    <div class="group">
+      <p class="label">Koordinat veya link</p>
+      <div class="row">
+        <input id="pasteInput" type="text" placeholder="Çevirme için koordinat/link yapıştır" aria-label="Koordinat veya link">
+        <button id="pasteBtn" type="button" style="flex:0 0 auto">Ekle</button>
+      </div>
     </div>
 
-    <label class="check"><input id="avoidHighways" type="checkbox"> Otoyollardan kaçın</label>
+    <div class="group">
+      <p class="label">Rota</p>
+      <label class="check"><input id="avoidHighways" type="checkbox"> Otoyollardan kaçın</label>
+      <div class="row">
+        <button id="routeBtn" class="primary" type="button">Rota çiz</button>
+        <button id="yandexBtn" type="button" disabled>Yandex'te aç</button>
+      </div>
+      <div class="row">
+        <button id="navBtn" class="primary" type="button" disabled>Navigasyonu başlat</button>
+        <button id="clearRouteBtn" type="button">Rotayı temizle</button>
+      </div>
+      <button id="gpsBtn" type="button">Konumumu başlangıç yap</button>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </div>
 
-    <div class="volumeRow">
+    <div class="group volumeRow">
+      <p class="label">Ses</p>
       <label for="sheetVolume">Navigasyon sesi: <span id="sheetVolumeText">100%</span></label>
       <input id="sheetVolume" type="range" min="0" max="100" step="10" value="100">
       <button id="sheetVoiceTestBtn" type="button">Sesi dene</button>
     </div>
 
-    <div class="row">
-      <button id="routeBtn" class="primary" type="button">Rota çiz</button>
-      <button id="yandexBtn" type="button" disabled>Yandex Navigasyon'da aç</button>
+    <div class="group">
+      <p class="label">Çevirme noktaları</p>
+      <ul id="zoneList"></ul>
     </div>
-    <button id="navBtn" class="primary" type="button" disabled>Navigasyonu başlat</button>
-
-    <p id="status" role="status" aria-live="polite"></p>
-
-    <h2>Çevirme noktaları</h2>
-    <ul id="zoneList"></ul>
 
     <details id="settings">
       <summary>Ayarlar</summary>
-      <p class="hint">Rota için ücretsiz bir OpenRouteService anahtarı gerekir (openrouteservice.org adresinden kayıt olun). Anahtar sadece bu telefonda saklanır.</p>
-      <div class="row">
-        <input id="apiKey" type="password" placeholder="OpenRouteService anahtarı" autocomplete="off" aria-label="API anahtarı">
-        <button id="saveKeyBtn" type="button" style="flex:0 0 auto">Kaydet</button>
+      <div class="group">
+        <p class="hint">Rota için ücretsiz bir OpenRouteService anahtarı gerekir (openrouteservice.org). Anahtar sadece bu telefonda saklanır.</p>
+        <div class="row">
+          <input id="apiKey" type="password" placeholder="OpenRouteService anahtarı" autocomplete="off" aria-label="API anahtarı">
+          <button id="saveKeyBtn" type="button" style="flex:0 0 auto">Kaydet</button>
+        </div>
+        <label class="check"><input id="beepToggle" type="checkbox" checked> Konuşmadan önce uyarı sesi (bip) çal</label>
+        <label class="check"><input id="nightToggle" type="checkbox"> Gece modu</label>
+        <p class="hint">Harita verisi © OpenStreetMap katkıda bulunanları.</p>
       </div>
     </details>
   </div>
@@ -204,6 +253,8 @@ const STORAGE_KEYS = {
   zones: 'routeAssistant.zones.v1',
   apiKey: 'routeAssistant.orsKey.v1',
   volume: 'routeAssistant.volume.v1',
+  beep: 'routeAssistant.beep.v1',
+  night: 'routeAssistant.night.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -212,6 +263,8 @@ const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the r
 const MAX_ACCURACY_METERS = 80;   // ignore GPS fixes worse than this
 const ANNOUNCE_AT = [80, 300];    // voice announcement distances (ascending)
 const REROUTE_COOLDOWN_MS = 20000; // minimum time between automatic reroutes (saves API quota)
+const ALERT_DISTANCES = [200, 500];  // meters: zone proximity announcements (ascending)
+const ALERT_RESET_METERS = 900;      // farther than this, a zone can be announced again
 
 // ---------- State ----------
 const state = {
@@ -229,7 +282,13 @@ const nav = {
   active: false, watchId: null, route: [], cum: [], steps: [], total: 1, duration: 0,
   lastIdx: 0, offCount: 0, follow: true, voiceOn: true, announced: new Set(),
   arrived: false, introSpoken: false, wakeLock: null, lastPos: null,
-  rerouting: false, lastRerouteAt: 0, pickZone: false, volume: 1,
+  rerouting: false, lastRerouteAt: 0, pickZone: false, volume: 1, beepOn: true,
+};
+
+// Live phone position (tracked from the moment the app opens)
+const me = {
+  point: null, coords: null, marker: null, circle: null, watchId: null,
+  prevPoint: null, heading: null, headingAt: 0, lastWhereAt: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -258,7 +317,6 @@ function pruneZones() {
 
 // ---------- Map setup ----------
 const map = L.map('map', { zoomControl: false }).setView(ISTANBUL_CENTER, 11);
-L.control.zoom({ position: 'topright' }).addTo(map);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; OpenStreetMap contributors',
@@ -363,7 +421,7 @@ function renderZones() {
 
     const li = document.createElement('li');
     const label = document.createElement('span');
-    label.textContent = `Nokta ${index + 1} · ${zone.radius} m · ${formatTimeLeft(zone.expiresAt)}`;
+    label.textContent = `${zone.name || `Nokta ${index + 1}`} · ${zone.radius} m · ${formatTimeLeft(zone.expiresAt)}`;
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'danger';
@@ -394,14 +452,16 @@ function setStatus(message, isError = false) {
 }
 
 // ---------- Zone actions ----------
-function addZone(lat, lng) {
+function addZone(lat, lng, name = '') {
   const radius = parseInt($('radius').value, 10);
   const ttlMinutes = parseInt($('ttl').value, 10);
+  const label = (name || $('zoneName').value || '').trim();
   state.zones.push({
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    lat, lng, radius,
+    lat, lng, radius, name: label,
     expiresAt: Date.now() + ttlMinutes * 60000,
   });
+  $('zoneName').value = '';
   saveZones();
   renderZones();
 }
@@ -512,14 +572,15 @@ function updateSearchUi() {
   $('pasteInput').placeholder = paste.placeholder;
   $('pasteInput').setAttribute('aria-label', paste.placeholder);
   $('pasteBtn').textContent = paste.button;
+  $('zoneGroup').hidden = state.tapMode !== 'zone';
 }
 
 // Applies a found or pasted location according to the mode selected in the bottom panel.
-function applyLocation(lat, lng) {
+function applyLocation(lat, lng, name = '') {
   if (state.tapMode === 'zone') {
-    addZone(lat, lng);
+    addZone(lat, lng, name);
     map.setView([lat, lng], 15);
-    setStatus('Çevirme noktası eklendi.');
+    setStatus(name ? `Çevirme noktası eklendi: ${name}` : 'Çevirme noktası eklendi.');
   } else if (state.tapMode === 'start') {
     state.start = { lat, lng };
     state.startIsGps = false;
@@ -532,6 +593,8 @@ function applyLocation(lat, lng) {
     map.setView([lat, lng], 14);
     setStatus('Varış noktası ayarlandı.');
   }
+  $('destQuery').value = '';
+  $('results').hidden = true;
 }
 
 // ---------- Destination search (OpenRouteService geocoding) ----------
@@ -545,7 +608,7 @@ async function searchDestination() {
   const params = new URLSearchParams({
     api_key: key,
     text: query,
-    size: '5',
+    size: '8',
     'boundary.country': 'TR',
     'boundary.rect.min_lon': String(ISTANBUL_BOUNDS.minLng),
     'boundary.rect.min_lat': String(ISTANBUL_BOUNDS.minLat),
@@ -580,7 +643,7 @@ function showResults(features) {
     button.type = 'button';
     button.textContent = feature.properties.label;
     button.addEventListener('click', () => {
-      applyLocation(lat, lng);
+      applyLocation(lat, lng, feature.properties.name || '');
       list.hidden = true;
     });
     li.appendChild(button);
@@ -751,7 +814,46 @@ function describeStep(step) {
 
 function setNavNotice(message) { $('navNotice').textContent = message || ''; }
 
-function speak(text) {
+// Attention tone: a short beep before speech makes warnings easier to notice when the voice is quiet.
+let audioCtx = null;
+
+function unlockAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) { /* audio is optional */ }
+}
+document.addEventListener('pointerdown', unlockAudio, { passive: true });
+
+function playTone(kind) {
+  if (!audioCtx) return;
+  try {
+    const start = audioCtx.currentTime + 0.02;
+    const peak = Math.max(0.0001, nav.volume);
+    (kind === 'double' ? [0, 0.24] : [0]).forEach((offset) => {
+      const oscillator = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      oscillator.type = 'square';
+      oscillator.frequency.value = 880;
+      gain.gain.setValueAtTime(0.0001, start + offset);
+      gain.gain.exponentialRampToValueAtTime(peak, start + offset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.18);
+      oscillator.connect(gain);
+      gain.connect(audioCtx.destination);
+      oscillator.start(start + offset);
+      oscillator.stop(start + offset + 0.2);
+    });
+  } catch (e) { /* audio is optional */ }
+}
+
+function speak(text, tone = 'single') {
+  if (!nav.voiceOn) return;
+  const withTone = Boolean(tone && nav.beepOn && audioCtx);
+  if (withTone) playTone(tone);
+  setTimeout(() => speakNow(text), withTone ? (tone === 'double' ? 520 : 320) : 0);
+}
+
+function speakNow(text) {
   if (!nav.voiceOn || !('speechSynthesis' in window)) return;
   try {
     const utterance = new SpeechSynthesisUtterance(text);
@@ -811,9 +913,17 @@ function findNextStep(along) {
 }
 
 function updateUserMarker(point, accuracy) {
-  navLayer.clearLayers();
-  L.circle(point, { radius: accuracy, color: '#0b6e99', weight: 1, fillOpacity: 0.1 }).addTo(navLayer);
-  L.circleMarker(point, { radius: 9, color: '#fff', weight: 3, fillColor: '#0b6e99', fillOpacity: 1 }).addTo(navLayer);
+  if (!me.marker) {
+    me.circle = L.circle(point, { radius: accuracy, color: '#0b6e99', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
+    me.marker = L.marker(point, {
+      icon: L.divIcon({ className: 'me-dot', html: '<span class="me-pulse"></span><span class="me-core"></span>', iconSize: [24, 24], iconAnchor: [12, 12] }),
+      interactive: false, keyboard: false, zIndexOffset: 1000,
+    }).addTo(map);
+  } else {
+    me.marker.setLatLng(point);
+    me.circle.setLatLng(point);
+    me.circle.setRadius(accuracy);
+  }
 }
 
 function renderBanner(next) {
@@ -848,7 +958,6 @@ function onPosition(position) {
   const { latitude, longitude, accuracy } = position.coords;
   const point = [latitude, longitude];
   nav.lastPos = point;
-  updateUserMarker(point, accuracy);
   if (nav.follow) map.panTo(point, { animate: true });
   if (accuracy > MAX_ACCURACY_METERS) {
     setNavNotice('GPS sinyali zayıf, konum doğruluğu düşük.');
@@ -929,17 +1038,14 @@ function startNavigation() {
   $('navStats').textContent = '';
   setNavNotice('');
   map.setZoom(17);
+  unlockAudio();
   speak('Navigasyon başladı');
   requestWakeLock();
-  nav.watchId = navigator.geolocation.watchPosition(onPosition, onPositionError, {
-    enableHighAccuracy: true, maximumAge: 1000, timeout: 20000,
-  });
+  if (me.coords) onPosition({ coords: me.coords });
 }
 
 function stopNavigation() {
   nav.active = false;
-  if (nav.watchId !== null) navigator.geolocation.clearWatch(nav.watchId);
-  nav.watchId = null;
   try { if (nav.wakeLock) nav.wakeLock.release(); } catch (e) { /* ignore */ }
   nav.wakeLock = null;
   nav.pickZone = false;
@@ -949,6 +1055,8 @@ function stopNavigation() {
   document.body.classList.remove('navigating');
   $('navBanner').hidden = true;
   $('navBar').hidden = true;
+  clearRoute();
+  setStatus('Rota bitirildi.');
 }
 
 async function recalculateFromHere(options = {}) {
@@ -1094,6 +1202,166 @@ $('yandexBtn').addEventListener('click', () => {
   window.open(buildYandexMapsUrl(state.start, state.dest, via, state.startIsGps), '_blank');
 });
 
+// ---------- Always-on location, zone proximity alerts, "where am I" ----------
+let toastTimer = null;
+function showToast(text, kind = 'info', ms = 8000) {
+  const el = $('toast');
+  el.textContent = text;
+  el.className = `toast ${kind}`;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+function bearingBetween(a, b) {
+  const rad = (d) => (d * Math.PI) / 180;
+  const y = Math.sin(rad(b[1] - a[1])) * Math.cos(rad(b[0]));
+  const x = Math.cos(rad(a[0])) * Math.sin(rad(b[0]))
+    - Math.sin(rad(a[0])) * Math.cos(rad(b[0])) * Math.cos(rad(b[1] - a[1]));
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function updateHeading(point, gpsHeading, speed) {
+  if (Number.isFinite(gpsHeading) && speed > 1.5) {
+    me.heading = gpsHeading;
+    me.headingAt = Date.now();
+    me.prevPoint = point;
+    return;
+  }
+  if (!me.prevPoint) { me.prevPoint = point; return; }
+  if (map.distance(me.prevPoint, point) >= 15) {
+    me.heading = bearingBetween(me.prevPoint, point);
+    me.headingAt = Date.now();
+    me.prevPoint = point;
+  }
+}
+
+// Travel direction in degrees (0 = north), or null when unknown.
+function getHeading() {
+  if (nav.active && nav.route.length > 1) {
+    const i = Math.min(nav.lastIdx, nav.route.length - 2);
+    return bearingBetween(nav.route[i], nav.route[i + 1]);
+  }
+  if (me.heading !== null && Date.now() - me.headingAt < 30000) return me.heading;
+  return null;
+}
+
+const alerted = new Map(); // zone id -> distances already announced
+
+function checkZoneProximity(point) {
+  const heading = getHeading();
+  state.zones.forEach((zone) => {
+    const zonePoint = [zone.lat, zone.lng];
+    const distance = map.distance(point, zonePoint);
+    if (distance > ALERT_RESET_METERS) { alerted.delete(zone.id); return; }
+
+    const done = alerted.get(zone.id) || new Set();
+    const threshold = ALERT_DISTANCES.find((t) => distance <= t && !done.has(t));
+    if (threshold === undefined) return;
+    ALERT_DISTANCES.filter((t) => t >= threshold).forEach((t) => done.add(t));
+    alerted.set(zone.id, done);
+
+    let side = 'near';
+    if (heading !== null) {
+      const relative = ((bearingBetween(point, zonePoint) - heading + 540) % 360) - 180; // <0 left, >0 right
+      if (Math.abs(relative) > 135) return; // already behind us
+      side = Math.abs(relative) < 35 ? 'ahead' : (relative > 0 ? 'right' : 'left');
+    }
+    announceZone(zone, distance, side);
+  });
+}
+
+function announceZone(zone, distance, side) {
+  const name = zone.name ? `${zone.name} çevirme noktası` : 'Çevirme noktası';
+  const where = { ahead: 'önünüzde', right: 'sağ tarafınızda', left: 'sol tarafınızda', near: 'yakınınızda' }[side];
+  const text = distance < 50
+    ? `${name}, çok yakınınızda`
+    : `${name}, ${Math.round(distance / 50) * 50} metre ${where}`;
+  showToast(text, 'alert', 10000);
+  try { if (navigator.vibrate) navigator.vibrate([250, 120, 250]); } catch (e) { /* optional */ }
+  speak(text, 'double');
+}
+
+function onGpsFix(position) {
+  const { latitude, longitude, accuracy, heading, speed } = position.coords;
+  const point = [latitude, longitude];
+  me.point = point;
+  me.coords = position.coords;
+  updateUserMarker(point, accuracy);
+  updateHeading(point, heading, speed);
+  checkZoneProximity(point);
+  if (nav.active) onPosition(position);
+}
+
+function onGpsError(error) {
+  if (nav.active) return onPositionError(error);
+  if (error.code === 1) setStatus('Konum izni verilmedi. Tarayıcı ayarlarından izin verin.', true);
+}
+
+function startTracking() {
+  if (!navigator.geolocation || me.watchId !== null) return;
+  me.watchId = navigator.geolocation.watchPosition(onGpsFix, onGpsError, {
+    enableHighAccuracy: true, maximumAge: 1000, timeout: 20000,
+  });
+}
+
+$('locateBtn').addEventListener('click', () => {
+  if (!me.point) return setStatus('Konum henüz alınamadı. Konum izni ve konum servisi açık mı?', true);
+  map.setView(me.point, Math.max(map.getZoom(), 16));
+});
+
+// Neighbourhood (mahalle) lookup through OpenStreetMap's reverse geocoder; runs only when the button is pressed.
+async function whereAmI() {
+  if (!me.point) return setStatus('Konum henüz alınamadı. Konum izni ve konum servisi açık mı?', true);
+  if (Date.now() - me.lastWhereAt < 3000) return;
+  me.lastWhereAt = Date.now();
+  showToast('Mahalle öğreniliyor...', 'info', 4000);
+  try {
+    const [lat, lng] = me.point;
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&addressdetails=1&accept-language=tr&lat=${lat}&lon=${lng}`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    const address = data.address || {};
+    const neighbourhood = address.suburb || address.neighbourhood || address.quarter || address.village || address.hamlet || '';
+    const district = address.city_district || address.town || address.county || address.city || '';
+    const road = address.road || '';
+    const place = [neighbourhood, district].filter(Boolean).join(', ');
+    const text = place || data.display_name || 'Konum bilgisi bulunamadı';
+    showToast(road ? `${text}\n${road}` : text, 'info', 10000);
+    speak(place ? `${place} bölgesindesiniz${road ? `, ${road} üzerinde` : ''}` : 'Mahalle bilgisi bulunamadı');
+  } catch (error) {
+    showToast(`Mahalle alınamadı (${error.message})`, 'alert', 6000);
+  }
+}
+$('whereBtn').addEventListener('click', whereAmI);
+
+// Ending a route removes the line and the destination from the map.
+function clearRoute() {
+  routeLayer.clearLayers();
+  state.lastRoute = null;
+  state.lastSteps = null;
+  state.lastDuration = 0;
+  state.dest = null;
+  renderPoints();
+  $('navBtn').disabled = true;
+  $('yandexBtn').disabled = true;
+}
+$('clearRouteBtn').addEventListener('click', () => { clearRoute(); setStatus('Rota temizlendi.'); });
+
+function setNight(on, save = true) {
+  document.body.classList.toggle('night', on);
+  $('nightToggle').checked = on;
+  if (save) storageSet(STORAGE_KEYS.night, on ? '1' : '0');
+}
+function setBeep(on, save = true) {
+  nav.beepOn = on;
+  $('beepToggle').checked = on;
+  if (save) storageSet(STORAGE_KEYS.beep, on ? '1' : '0');
+}
+$('nightToggle').addEventListener('change', (event) => setNight(event.target.checked));
+$('beepToggle').addEventListener('change', (event) => setBeep(event.target.checked));
+
 // ---------- Init ----------
 loadZones();
 renderZones();
@@ -1103,7 +1371,10 @@ updateSearchUi();
   const savedVolume = storageGet(STORAGE_KEYS.volume);
   setVolume(savedVolume === null ? 100 : savedVolume, false);
 }
+setNight(storageGet(STORAGE_KEYS.night) === '1', false);
+setBeep(storageGet(STORAGE_KEYS.beep) !== '0', false);
 useGpsAsStart();
+startTracking();
 $('apiKey').value = storageGet(STORAGE_KEYS.apiKey) || '';
 if (!storageGet(STORAGE_KEYS.apiKey)) $('settings').open = true;
 setInterval(() => { pruneZones(); saveZones(); renderZones(); }, 30000);
