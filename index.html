@@ -217,6 +217,20 @@
   <p class="navNotice" id="navNotice" role="status" aria-live="polite"></p>
   <div class="navStats" id="navStats"></div>
   <div class="navZonePanel" id="navZonePanel" hidden>
+    <input id="navZoneName" type="text" placeholder="Nokta adı (isteğe bağlı)" aria-label="Çevirme noktası adı" autocomplete="off">
+    <div class="row">
+      <select id="navRadius" aria-label="Daire yarıçapı">
+        <option value="200">200 m</option>
+        <option value="300" selected>300 m</option>
+        <option value="500">500 m</option>
+      </select>
+      <select id="navTtl" aria-label="Kaç dakika geçerli">
+        <option value="60">60 dk</option>
+        <option value="120">120 dk</option>
+        <option value="180">180 dk</option>
+        <option value="540" selected>540 dk (9 saat)</option>
+      </select>
+    </div>
     <div class="row">
       <input id="navZoneInput" type="text" placeholder="Koordinat veya Google Maps linki" aria-label="Çevirme konumu">
       <button id="navZoneAddBtn" type="button" style="flex:0 0 auto">Ekle</button>
@@ -263,7 +277,7 @@ const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the r
 const MAX_ACCURACY_METERS = 80;   // ignore GPS fixes worse than this
 const ANNOUNCE_AT = [80, 300];    // voice announcement distances (ascending)
 const REROUTE_COOLDOWN_MS = 20000; // minimum time between automatic reroutes (saves API quota)
-const ALERT_DISTANCES = [200, 500];  // meters: zone proximity announcements (ascending)
+const ALERT_DISTANCES = [30, 100, 250, 500]; // meters: zone proximity announcements (ascending)
 const ALERT_RESET_METERS = 900;      // farther than this, a zone can be announced again
 
 // ---------- State ----------
@@ -456,14 +470,12 @@ function addZone(lat, lng, name = '') {
   const radius = parseInt($('radius').value, 10);
   const ttlMinutes = parseInt($('ttl').value, 10);
   const label = (name || $('zoneName').value || '').trim();
-  state.zones.push({
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    lat, lng, radius, name: label,
-    expiresAt: Date.now() + ttlMinutes * 60000,
-  });
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  state.zones.push({ id, lat, lng, radius, name: label, expiresAt: Date.now() + ttlMinutes * 60000 });
   $('zoneName').value = '';
   saveZones();
   renderZones();
+  if (!label) queueZoneNaming(id);
 }
 
 function removeZone(id) {
@@ -1130,17 +1142,27 @@ function testVoice() {
 ['navVoiceTestBtn', 'sheetVoiceTestBtn'].forEach((id) => $(id).addEventListener('click', testVoice));
 
 $('navBtn').addEventListener('click', startNavigation);
-$('navZoneBtn').addEventListener('click', () => { $('navZonePanel').hidden = !$('navZonePanel').hidden; });
+$('navZoneBtn').addEventListener('click', () => {
+  const panel = $('navZonePanel');
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden) { $('navRadius').value = $('radius').value; $('navTtl').value = $('ttl').value; }
+});
+$('navRadius').addEventListener('change', (event) => { $('radius').value = event.target.value; });
+$('navTtl').addEventListener('change', (event) => { $('ttl').value = event.target.value; });
 $('navZoneCloseBtn').addEventListener('click', () => { $('navZonePanel').hidden = true; });
 $('navZoneAddBtn').addEventListener('click', async () => {
   const result = readLocationText($('navZoneInput').value);
   if (result.error) return setNavNotice(result.error);
   $('navZoneInput').value = '';
+  $('zoneName').value = $('navZoneName').value;
+  $('navZoneName').value = '';
   $('navZonePanel').hidden = true;
   await addZoneDuringNavigation(result.point.lat, result.point.lng);
 });
 $('navZonePickBtn').addEventListener('click', () => {
   nav.pickZone = true;
+  $('zoneName').value = $('navZoneName').value;
+  $('navZoneName').value = '';
   nav.follow = false;
   $('navFollowBtn').hidden = false;
   $('navZonePanel').hidden = true;
@@ -1264,19 +1286,19 @@ function checkZoneProximity(point) {
     let side = 'near';
     if (heading !== null) {
       const relative = ((bearingBetween(point, zonePoint) - heading + 540) % 360) - 180; // <0 left, >0 right
-      if (Math.abs(relative) > 135) return; // already behind us
-      side = Math.abs(relative) < 35 ? 'ahead' : (relative > 0 ? 'right' : 'left');
+      const angle = Math.abs(relative);
+      side = angle < 35 ? 'ahead' : (angle > 135 ? 'behind' : (relative > 0 ? 'right' : 'left'));
     }
     announceZone(zone, distance, side);
   });
 }
 
 function announceZone(zone, distance, side) {
-  const name = zone.name ? `${zone.name} çevirme noktası` : 'Çevirme noktası';
-  const where = { ahead: 'önünüzde', right: 'sağ tarafınızda', left: 'sol tarafınızda', near: 'yakınınızda' }[side];
-  const text = distance < 50
-    ? `${name}, çok yakınınızda`
-    : `${name}, ${Math.round(distance / 50) * 50} metre ${where}`;
+  const meters = distance < 300
+    ? Math.max(10, Math.round(distance / 10) * 10)
+    : Math.round(distance / 50) * 50;
+  const where = { ahead: 'önünüzde', right: 'sağ tarafta', left: 'sol tarafta', behind: 'arkanızda', near: 'yakınınızda' }[side];
+  const text = `${meters} metre ${where}, ${zone.name ? `${zone.name} ` : ''}çevirme işareti`;
   showToast(text, 'alert', 10000);
   try { if (navigator.vibrate) navigator.vibrate([250, 120, 250]); } catch (e) { /* optional */ }
   speak(text, 'double');
@@ -1310,28 +1332,76 @@ $('locateBtn').addEventListener('click', () => {
   map.setView(me.point, Math.max(map.getZoom(), 16));
 });
 
-// Neighbourhood (mahalle) lookup through OpenStreetMap's reverse geocoder; runs only when the button is pressed.
+// Reverse geocoding (OpenStreetMap Nominatim): coordinates -> landmark / street / neighbourhood / district.
+async function reverseGeocode(lat, lng) {
+  const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&accept-language=tr&lat=${lat}&lon=${lng}`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+function describePlace(data) {
+  const a = (data && data.address) || {};
+  const road = a.road || a.pedestrian || a.footway || '';
+  const neighbourhood = a.suburb || a.neighbourhood || a.quarter || a.village || a.hamlet || '';
+  const district = a.city_district || a.town || a.county || a.city || '';
+  const candidate = (data && data.name) || a.amenity || a.shop || a.tourism || a.leisure || a.office || '';
+  const isLandmark = candidate && candidate !== road && candidate !== neighbourhood && candidate !== district && !/^yes$/i.test(candidate);
+  return { landmark: isLandmark ? candidate : '', road, neighbourhood, district };
+}
+
+// Short name used in warnings: a known place if there is one, otherwise street / neighbourhood.
+function shortPlaceName(place) {
+  if (place.landmark) return place.landmark;
+  if (place.road && place.neighbourhood) return `${place.neighbourhood}, ${place.road}`;
+  return place.road || place.neighbourhood || place.district || '';
+}
+
+// Unnamed checkpoints get their name automatically (one request per second at most).
+const nameQueue = [];
+let nameBusy = false;
+
+function queueZoneNaming(id) {
+  nameQueue.push(id);
+  processNameQueue();
+}
+
+async function processNameQueue() {
+  if (nameBusy) return;
+  nameBusy = true;
+  while (nameQueue.length) {
+    const id = nameQueue.shift();
+    const zone = state.zones.find((z) => z.id === id);
+    if (zone && !zone.name) {
+      try {
+        zone.name = shortPlaceName(describePlace(await reverseGeocode(zone.lat, zone.lng)));
+        saveZones();
+        renderZones();
+      } catch (e) { /* the checkpoint simply stays unnamed */ }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+  }
+  nameBusy = false;
+}
+
+// "Where am I?": says whatever is available (known place, street, neighbourhood, district).
 async function whereAmI() {
   if (!me.point) return setStatus('Konum henüz alınamadı. Konum izni ve konum servisi açık mı?', true);
   if (Date.now() - me.lastWhereAt < 3000) return;
   me.lastWhereAt = Date.now();
-  showToast('Mahalle öğreniliyor...', 'info', 4000);
+  showToast('Yer öğreniliyor...', 'info', 4000);
   try {
-    const [lat, lng] = me.point;
-    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&addressdetails=1&accept-language=tr&lat=${lat}&lon=${lng}`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    const address = data.address || {};
-    const neighbourhood = address.suburb || address.neighbourhood || address.quarter || address.village || address.hamlet || '';
-    const district = address.city_district || address.town || address.county || address.city || '';
-    const road = address.road || '';
-    const place = [neighbourhood, district].filter(Boolean).join(', ');
-    const text = place || data.display_name || 'Konum bilgisi bulunamadı';
-    showToast(road ? `${text}\n${road}` : text, 'info', 10000);
-    speak(place ? `${place} bölgesindesiniz${road ? `, ${road} üzerinde` : ''}` : 'Mahalle bilgisi bulunamadı');
+    const place = describePlace(await reverseGeocode(me.point[0], me.point[1]));
+    const parts = [place.landmark ? `${place.landmark} yakını` : '', place.road, place.neighbourhood, place.district].filter(Boolean);
+    if (!parts.length) {
+      showToast('Yer bilgisi bulunamadı', 'alert', 6000);
+      speak('Yer bilgisi bulunamadı');
+      return;
+    }
+    showToast(parts.join('\n'), 'info', 12000);
+    speak(`Şu an ${parts.join(', ')}`);
   } catch (error) {
-    showToast(`Mahalle alınamadı (${error.message})`, 'alert', 6000);
+    showToast(`Yer bilgisi alınamadı (${error.message})`, 'alert', 6000);
   }
 }
 $('whereBtn').addEventListener('click', whereAmI);
