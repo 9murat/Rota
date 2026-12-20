@@ -300,18 +300,20 @@ function isInIstanbul(lat, lng) {
 function parseLocation(text) {
   const value = decodeURIComponent(text.trim());
   const patterns = [
-    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
-    /@(-?\d+\.\d+),(-?\d+\.\d+)/,
-    /[?&](?:q|ll|query|destination)=(-?\d+\.\d+),\s*(-?\d+\.\d+)/,
-    /(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/,
+    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,                                   // Google Maps place links
+    /@(-?\d+\.\d+),(-?\d+\.\d+)/,                                       // Google Maps @lat,lng
+    /[?&](?:q|ll|pt|query|destination)=(-?\d+\.\d+),\s*(-?\d+\.\d+)/,   // Google / Yandex query parameters
+    /whatshere\[point\]=(-?\d+\.\d+),\s*(-?\d+\.\d+)/,                  // Yandex Maps "what is here" links
+    /(-?\d{1,3}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/,                     // plain "lat, lng" text
   ];
   for (const pattern of patterns) {
     const match = value.match(pattern);
-    if (match) {
-      const lat = parseFloat(match[1]);
-      const lng = parseFloat(match[2]);
-      if (isInIstanbul(lat, lng)) return { lat, lng };
-    }
+    if (!match) continue;
+    const a = parseFloat(match[1]);
+    const b = parseFloat(match[2]);
+    // Yandex web links use lng,lat while most other sources use lat,lng: accept either order.
+    if (isInIstanbul(a, b)) return { lat: a, lng: b };
+    if (isInIstanbul(b, a)) return { lat: b, lng: a };
   }
   return null;
 }
@@ -458,20 +460,14 @@ $('gpsBtn').addEventListener('click', () => {
   useGpsAsStart();
 });
 
-$('pasteBtn').addEventListener('click', () => {
-  const text = $('pasteInput').value;
-  if (!text.trim()) return setStatus('Önce bir koordinat veya link yapıştırın.', true);
-  if (/goo\.gl|maps\.app/i.test(text)) {
-    return setStatus('Kısa linkler henüz desteklenmiyor. Linki Google Maps\'te açın, iğneye uzun basıp koordinatı kopyalayın.', true);
-  }
-  let point = null;
-  try { point = parseLocation(text); } catch (e) { point = null; }
-  if (!point) return setStatus('Konum anlaşılamadı veya İstanbul dışında. Örnek: 41.0082, 28.9784', true);
-  addZone(point.lat, point.lng);
-  map.setView([point.lat, point.lng], 15);
+// Coordinates / Google Maps link pasted into the panel: applied according to the selected mode.
+function addFromPasteInput() {
+  const result = readLocationText($('pasteInput').value);
+  if (result.error) return setStatus(result.error, true);
+  applyLocation(result.point.lat, result.point.lng);
   $('pasteInput').value = '';
-  setStatus('Çevirme noktası eklendi.');
-});
+}
+$('pasteBtn').addEventListener('click', addFromPasteInput);
 
 $('saveKeyBtn').addEventListener('click', () => {
   storageSet(STORAGE_KEYS.apiKey, $('apiKey').value.trim());
@@ -485,10 +481,20 @@ const SEARCH_LABELS = {
   dest: 'Varış adresi ara',
 };
 
+const PASTE_LABELS = {
+  zone: { placeholder: 'Çevirme için koordinat/link yapıştır', button: 'Ekle' },
+  start: { placeholder: 'Başlangıç için koordinat/link yapıştır', button: 'Ayarla' },
+  dest: { placeholder: 'Varış için koordinat/link yapıştır', button: 'Ayarla' },
+};
+
 function updateSearchUi() {
   const label = SEARCH_LABELS[state.tapMode];
   $('destQuery').placeholder = label;
   $('destQuery').setAttribute('aria-label', label);
+  const paste = PASTE_LABELS[state.tapMode];
+  $('pasteInput').placeholder = paste.placeholder;
+  $('pasteInput').setAttribute('aria-label', paste.placeholder);
+  $('pasteBtn').textContent = paste.button;
 }
 
 // Applies a found or pasted location according to the mode selected in the bottom panel.
@@ -952,7 +958,7 @@ async function recalculateFromHere(options = {}) {
 // Turns pasted text (coordinates or a Google Maps link) into a point.
 function readLocationText(text) {
   if (!text || !text.trim()) return { error: 'Önce bir koordinat veya link yapıştırın.' };
-  if (/goo\.gl|maps\.app/i.test(text)) return { error: 'Kısa linkler desteklenmiyor. Uzun linki veya koordinatı yapıştırın.' };
+  if (/goo\.gl|maps\.app|yandex\.[a-z.]+\/maps\/-\//i.test(text)) return { error: 'Kısa linkler desteklenmiyor. Uzun linki veya koordinatı yapıştırın.' };
   let point = null;
   try { point = parseLocation(text); } catch (e) { point = null; }
   return point ? { point } : { error: 'Konum anlaşılamadı veya İstanbul dışında.' };
