@@ -138,7 +138,6 @@
 
     <div class="group" id="zoneGroup">
       <p class="label">Çevirme noktası ayarı</p>
-      <input id="zoneName" type="text" placeholder="Nokta adı (örn. Logo Konutları)" aria-label="Çevirme noktası adı" autocomplete="off">
       <div class="row">
         <select id="radius" aria-label="Daire yarıçapı">
           <option value="200">200 m</option>
@@ -217,7 +216,6 @@
   <p class="navNotice" id="navNotice" role="status" aria-live="polite"></p>
   <div class="navStats" id="navStats"></div>
   <div class="navZonePanel" id="navZonePanel" hidden>
-    <input id="navZoneName" type="text" placeholder="Nokta adı (isteğe bağlı)" aria-label="Çevirme noktası adı" autocomplete="off">
     <div class="row">
       <select id="navRadius" aria-label="Daire yarıçapı">
         <option value="200">200 m</option>
@@ -469,10 +467,9 @@ function setStatus(message, isError = false) {
 function addZone(lat, lng, name = '') {
   const radius = parseInt($('radius').value, 10);
   const ttlMinutes = parseInt($('ttl').value, 10);
-  const label = (name || $('zoneName').value || '').trim();
+  const label = (name || '').trim();
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   state.zones.push({ id, lat, lng, radius, name: label, expiresAt: Date.now() + ttlMinutes * 60000 });
-  $('zoneName').value = '';
   saveZones();
   renderZones();
   if (!label) queueZoneNaming(id);
@@ -549,12 +546,13 @@ $('gpsBtn').addEventListener('click', () => {
   useGpsAsStart();
 });
 
-// Coordinates / Google Maps link pasted into the panel: applied according to the selected mode.
-function addFromPasteInput() {
-  const result = readLocationText($('pasteInput').value);
-  if (result.error) return setStatus(result.error, true);
-  applyLocation(result.point.lat, result.point.lng);
-  $('pasteInput').value = '';
+// Coordinates / link / place card pasted into the panel: applied according to the selected mode.
+async function addFromPasteInput() {
+  const text = $('pasteInput').value;
+  const result = readLocationText(text);
+  if (result.point) return applyLocation(result.point.lat, result.point.lng);
+  if (result.error && !result.noCoordinates) return setStatus(result.error, true);
+  await searchFromText(text);
 }
 $('pasteBtn').addEventListener('click', addFromPasteInput);
 
@@ -606,16 +604,15 @@ function applyLocation(lat, lng, name = '') {
     setStatus('Varış noktası ayarlandı.');
   }
   $('destQuery').value = '';
+  $('pasteInput').value = '';
   $('results').hidden = true;
 }
 
 // ---------- Destination search (OpenRouteService geocoding) ----------
-async function searchDestination() {
+// Each source returns [{ lat, lng, label, name }].
+async function geocodeOrs(query) {
   const key = storageGet(STORAGE_KEYS.apiKey);
-  const query = $('destQuery').value.trim();
-  if (!key) return setStatus('Önce Ayarlar bölümüne OpenRouteService anahtarını girin.', true);
-  if (!query) return;
-
+  if (!key) return [];
   const center = map.getCenter();
   const params = new URLSearchParams({
     api_key: key,
@@ -629,33 +626,126 @@ async function searchDestination() {
     'focus.point.lon': String(center.lng),
     'focus.point.lat': String(center.lat),
   });
+  const response = await fetch(`${ORS_GEOCODE_URL}?${params}`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = await response.json();
+  return (data.features || []).map((f) => ({
+    lat: f.geometry.coordinates[1],
+    lng: f.geometry.coordinates[0],
+    label: f.properties.label,
+    name: f.properties.name || '',
+  }));
+}
 
+async function geocodeNominatim(query) {
+  const b = ISTANBUL_BOUNDS;
+  const params = new URLSearchParams({
+    q: query, format: 'jsonv2', limit: '8', 'accept-language': 'tr', countrycodes: 'tr',
+    viewbox: `${b.minLng},${b.maxLat},${b.maxLng},${b.minLat}`, bounded: '0',
+  });
+  const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = await response.json();
+  return data.map((item) => {
+    const parts = String(item.display_name || '').split(',');
+    return {
+      lat: parseFloat(item.lat),
+      lng: parseFloat(item.lon),
+      label: parts.slice(0, 4).join(',').trim(),
+      name: item.name || parts[0].trim(),
+    };
+  });
+}
+
+// Searches both sources and merges the answers (duplicates and places outside Istanbul are dropped).
+async function searchPlaces(query) {
+  const sources = [geocodeNominatim];
+  if (storageGet(STORAGE_KEYS.apiKey)) sources.push(geocodeOrs);
+  const settled = await Promise.allSettled(sources.map((source) => source(query)));
+  if (settled.every((item) => item.status === 'rejected')) throw new Error(settled[0].reason.message);
+  const found = [];
+  const seen = new Set();
+  settled.forEach((item) => {
+    if (item.status !== 'fulfilled') return;
+    item.value.forEach((place) => {
+      const key = `${place.lat.toFixed(4)},${place.lng.toFixed(4)}`;
+      if (seen.has(key) || !isInIstanbul(place.lat, place.lng)) return;
+      seen.add(key);
+      found.push(place);
+    });
+  });
+  return found.slice(0, 8);
+}
+
+async function searchDestination() {
+  const query = $('destQuery').value.trim();
+  if (!query) return;
+  setStatus(`Aranıyor: ${query}`);
   try {
-    const response = await fetch(`${ORS_GEOCODE_URL}?${params}`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    showResults(data.features || []);
+    const results = await searchPlaces(query);
+    showResults(results);
+    if (results.length) setStatus('Üstteki listeden doğru yeri seçin.');
   } catch (error) {
-    setStatus(`Adres aranamadı (${error.message}). Anahtarı ve internet bağlantısını kontrol edin.`, true);
+    setStatus(`Adres aranamadı (${error.message}). İnternet bağlantısını kontrol edin.`, true);
   }
 }
 
-function showResults(features) {
+// A pasted place card (for example shared from Yandex) has a name and an address but no coordinates.
+function placeQueriesFromText(text) {
+  const cleaned = text.replace(/https?:\/\/\S+/g, ' ');
+  const lines = cleaned.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  let name = lines[0] || '';
+  let address = lines[1] || '';
+  if (lines.length === 1) {
+    const index = lines[0].search(/[iİ]stanbul\s*,/);
+    if (index > 0) {
+      name = lines[0].slice(0, index).trim();
+      address = lines[0].slice(index).trim();
+    }
+  }
+  if (!name) return [];
+  const parts = address.split(',').map((part) => part.trim()).filter(Boolean);
+  const district = parts.length > 1 && /^[iİ]stanbul$/i.test(parts[0]) ? parts[1] : '';
+  const queries = [district ? `${name} ${district}` : name];
+  if (address) queries.push(address);
+  return queries;
+}
+
+async function searchFromText(text) {
+  const queries = placeQueriesFromText(text);
+  if (!queries.length) {
+    return setStatus('Konum anlaşılamadı. Koordinat, Google/Yandex linki veya yer adı yapıştırın.', true);
+  }
+  setStatus(`Aranıyor: ${queries[0]}`);
+  try {
+    for (const query of queries) {
+      const results = await searchPlaces(query);
+      if (results.length) {
+        showResults(results);
+        return setStatus('Üstteki listeden doğru yeri seçin.');
+      }
+    }
+    setStatus('Yer bulunamadı. Yandex\'te yere uzun basıp iğne bırakın, Paylaş ile gelen linki yapıştırın veya haritaya dokunun.', true);
+  } catch (error) {
+    setStatus(`Adres aranamadı (${error.message}). İnternet bağlantısını kontrol edin.`, true);
+  }
+}
+
+function showResults(results) {
   const list = $('results');
   list.textContent = '';
-  if (!features.length) {
+  if (!results.length) {
     setStatus('Adres bulunamadı. Haritaya dokunarak da seçebilirsiniz.', true);
     list.hidden = true;
     return;
   }
-  features.forEach((feature) => {
-    const [lng, lat] = feature.geometry.coordinates;
+  results.forEach((place) => {
     const li = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = feature.properties.label;
+    button.textContent = place.label;
     button.addEventListener('click', () => {
-      applyLocation(lat, lng, feature.properties.name || '');
+      applyLocation(place.lat, place.lng, place.name || '');
       list.hidden = true;
     });
     li.appendChild(button);
@@ -666,18 +756,19 @@ function showResults(features) {
 
 $('searchBtn').addEventListener('click', searchDestination);
 
-// Paste from clipboard: coordinates/links set the destination directly, plain text is searched as an address.
+// Paste from clipboard: coordinates/links are applied directly, a place name or place card is searched.
 async function pasteDestination() {
+  let text = '';
   try {
-    const text = (await navigator.clipboard.readText()).trim();
-    if (!text) return setStatus('Pano boş. Önce adresi kopyalayın.', true);
-    const result = readLocationText(text);
-    if (result.point) return applyLocation(result.point.lat, result.point.lng);
-    $('destQuery').value = text;
-    searchDestination();
+    text = (await navigator.clipboard.readText()).trim();
   } catch (e) {
-    setStatus('Panoya erişilemedi. Arama kutusuna uzun basıp yapıştırabilirsiniz.', true);
+    return setStatus('Panoya erişilemedi. Arama kutusuna uzun basıp yapıştırabilirsiniz.', true);
   }
+  if (!text) return setStatus('Pano boş. Önce adresi kopyalayın.', true);
+  const result = readLocationText(text);
+  if (result.point) return applyLocation(result.point.lat, result.point.lng);
+  if (result.error && !result.noCoordinates) return setStatus(result.error, true);
+  await searchFromText(text);
 }
 $('destPasteBtn').addEventListener('click', pasteDestination);
 $('destQuery').addEventListener('keydown', (event) => { if (event.key === 'Enter') searchDestination(); });
@@ -1099,7 +1190,7 @@ function readLocationText(text) {
   if (/goo\.gl|maps\.app|yandex\.[a-z.]+\/maps\/-\//i.test(text)) return { error: 'Kısa linkler desteklenmiyor. Uzun linki veya koordinatı yapıştırın.' };
   let point = null;
   try { point = parseLocation(text); } catch (e) { point = null; }
-  return point ? { point } : { error: 'Konum anlaşılamadı veya İstanbul dışında.' };
+  return point ? { point } : { error: 'Konum anlaşılamadı veya İstanbul dışında.', noCoordinates: true };
 }
 
 // Adds a checkpoint while navigating; the route is recalculated only if the remaining route passes through it.
@@ -1154,15 +1245,11 @@ $('navZoneAddBtn').addEventListener('click', async () => {
   const result = readLocationText($('navZoneInput').value);
   if (result.error) return setNavNotice(result.error);
   $('navZoneInput').value = '';
-  $('zoneName').value = $('navZoneName').value;
-  $('navZoneName').value = '';
   $('navZonePanel').hidden = true;
   await addZoneDuringNavigation(result.point.lat, result.point.lng);
 });
 $('navZonePickBtn').addEventListener('click', () => {
   nav.pickZone = true;
-  $('zoneName').value = $('navZoneName').value;
-  $('navZoneName').value = '';
   nav.follow = false;
   $('navFollowBtn').hidden = false;
   $('navZonePanel').hidden = true;
