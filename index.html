@@ -103,6 +103,28 @@
   .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; font-weight: 600; }
   .navButtons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .navZonePanel, .volumeRow { display: grid; gap: 8px; }
+
+  /* Golden navigation arrow */
+  .me-wrap { position: relative; width: 44px; height: 44px; }
+  .me-wrap .me-pulse { position: absolute; inset: -4px; border-radius: 50%; background: rgba(242, 169, 0, .28); animation: me-pulse 2s ease-out infinite; }
+  .me-wrap .me-core { position: absolute; inset: 11px; border-radius: 50%; background: #f2a900; border: 3px solid #fff; box-shadow: 0 1px 5px rgba(0, 0, 0, .5); }
+  .me-wrap .me-arrow { position: absolute; inset: 0; width: 100%; height: 100%; filter: drop-shadow(0 3px 4px rgba(0, 0, 0, .55)); transition: transform .35s linear; }
+  .me-wrap:not(.has-heading) .me-arrow { display: none; }
+  .me-wrap.has-heading .me-core { display: none; }
+
+  /* Route decorations */
+  .route-arrow { width: 16px; height: 16px; display: block; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .5)); }
+  .turn-badge { width: 26px; height: 26px; border-radius: 50%; background: var(--card); color: var(--ink); border: 2px solid var(--route); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px; box-shadow: 0 2px 6px rgba(0, 0, 0, .35); }
+  .pin { position: absolute; left: 0; top: 0; width: 34px; height: 34px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); border: 3px solid #fff; box-shadow: 0 3px 8px rgba(0, 0, 0, .45); display: flex; align-items: center; justify-content: center; }
+  .pin span { transform: rotate(45deg); color: #fff; font-weight: 800; font-size: 14px; }
+  .pin-start { background: #1b7f5c; }
+  .pin-dest { background: #d7263d; }
+
+  /* Turn-by-turn list */
+  .steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .steps li { display: grid; grid-template-columns: 32px 1fr auto; gap: 10px; align-items: center; padding: 8px 10px; border-radius: 12px; background: var(--paper); cursor: pointer; }
+  .steps .step-icon { font-size: 1.3rem; text-align: center; font-weight: 800; }
+  .steps .step-dist { color: var(--muted); font-size: .9rem; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -120,6 +142,7 @@
 <div class="fabs">
   <button id="locateBtn" class="fab" type="button" aria-label="Konumuma git">⌖</button>
   <button id="whereBtn" class="fab fab-text" type="button" aria-label="Hangi mahalledeyim">Nerede?</button>
+  <button id="themeBtn" class="fab" type="button" aria-label="Karanlık moda geç">☾</button>
 </div>
 
 <div class="toast" id="toast" role="alert" hidden></div>
@@ -182,6 +205,10 @@
       </div>
       <button id="gpsBtn" type="button">Konumumu başlangıç yap</button>
       <p id="status" class="status" role="status" aria-live="polite"></p>
+      <details id="stepsBox" hidden>
+        <summary id="stepsSummary">Yol tarifi</summary>
+        <ol id="stepsList" class="steps"></ol>
+      </details>
     </div>
 
     <div class="group volumeRow">
@@ -205,7 +232,17 @@
           <button id="saveKeyBtn" type="button" style="flex:0 0 auto">Kaydet</button>
         </div>
         <label class="check"><input id="beepToggle" type="checkbox" checked> Konuşmadan önce uyarı sesi (bip) çal</label>
-        <label class="check"><input id="nightToggle" type="checkbox"> Gece modu</label>
+        <p class="label">Görünüm</p>
+        <select id="themeSelect" aria-label="Görünüm">
+          <option value="auto" selected>Otomatik (akşam karanlık)</option>
+          <option value="dark">Karanlık</option>
+          <option value="light">Aydınlık</option>
+        </select>
+        <p class="label">Rota rengi</p>
+        <select id="routeColor" aria-label="Rota rengi">
+          <option value="orange" selected>Turuncu</option>
+          <option value="blue">Mavi</option>
+        </select>
         <p class="hint">Harita verisi © OpenStreetMap katkıda bulunanları.</p>
       </div>
     </details>
@@ -282,6 +319,8 @@ const STORAGE_KEYS = {
   volume: 'routeAssistant.volume.v1',
   beep: 'routeAssistant.beep.v1',
   night: 'routeAssistant.night.v1',
+  theme: 'routeAssistant.theme.v1',
+  routeColor: 'routeAssistant.routeColor.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -316,7 +355,7 @@ const nav = {
 // Live phone position (tracked from the moment the app opens)
 const me = {
   point: null, coords: null, marker: null, circle: null, watchId: null,
-  prevPoint: null, heading: null, headingAt: 0, lastWhereAt: 0,
+  prevPoint: null, heading: null, headingAt: 0, lastWhereAt: 0, arrowAngle: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -552,15 +591,18 @@ function renderZones() {
   });
 }
 
+const pinIcon = (cssClass, label) => L.divIcon({
+  className: '', html: `<div class="pin ${cssClass}"><span>${label}</span></div>`, iconSize: [34, 42], iconAnchor: [17, 41],
+});
+
 function renderPoints() {
   pointLayer.clearLayers();
-  if (state.start) {
-    L.circleMarker([state.start.lat, state.start.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#1b7f5c', fillOpacity: 1 })
-      .bindTooltip('Başlangıç').addTo(pointLayer);
+  // When the start is the phone's own position, the golden arrow already marks it.
+  if (state.start && !state.startIsGps) {
+    L.marker([state.start.lat, state.start.lng], { icon: pinIcon('pin-start', 'A'), interactive: false, keyboard: false }).addTo(pointLayer);
   }
   if (state.dest) {
-    L.circleMarker([state.dest.lat, state.dest.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#14213d', fillOpacity: 1 })
-      .bindTooltip('Varış').addTo(pointLayer);
+    L.marker([state.dest.lat, state.dest.lng], { icon: pinIcon('pin-dest', '⚑'), interactive: false, keyboard: false }).addTo(pointLayer);
   }
 }
 
@@ -1086,16 +1128,13 @@ async function planRoute(options = {}) {
     const safe = await fetchRoute(coordinates, rings, avoidHighways, apiKey, true);
     const normal = rings.length ? await fetchRoute(coordinates, [], avoidHighways, apiKey) : safe;
 
-    routeLayer.clearLayers();
-    if (rings.length) {
-      L.polyline(normal.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8 }).addTo(routeLayer);
-    }
-    const line = L.polyline(safe.latlngs, { color: '#0b6e99', weight: 6 }).addTo(routeLayer);
+    const line = drawRoute(safe, rings.length ? normal : null);
     if (options.fit !== false) map.fitBounds(line.getBounds(), { padding: [40, 40] });
     state.lastRoute = safe.latlngs;
     state.lastSteps = safe.steps;
     state.lastDuration = safe.duration;
     $('yandexBtn').disabled = false;
+    renderSteps(safe);
 
     const hits = state.zones.filter((zone) => routeHitsZone(normal.latlngs, zone)).length;
     const extra = formatMin(safe.duration) - formatMin(normal.duration);
@@ -1252,11 +1291,20 @@ function findNextStep(along) {
   return null;
 }
 
+const ARROW_SVG = '<svg class="me-arrow" viewBox="0 0 48 48" aria-hidden="true">'
+  + '<defs><linearGradient id="goldArrow" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe680"/><stop offset="1" stop-color="#f0a200"/></linearGradient></defs>'
+  + '<path d="M24 3 L42 43 L24 34 L6 43 Z" fill="url(#goldArrow)" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round"/>'
+  + '<path d="M24 3 L24 34 L6 43 Z" fill="#000000" opacity="0.14"/></svg>';
+
 function updateUserMarker(point, accuracy) {
   if (!me.marker) {
-    me.circle = L.circle(point, { radius: accuracy, color: '#0b6e99', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
+    me.circle = L.circle(point, { radius: accuracy, color: '#f2a900', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(map);
     me.marker = L.marker(point, {
-      icon: L.divIcon({ className: 'me-dot', html: '<span class="me-pulse"></span><span class="me-core"></span>', iconSize: [24, 24], iconAnchor: [12, 12] }),
+      icon: L.divIcon({
+        className: 'me-dot',
+        html: `<div class="me-wrap"><span class="me-pulse"></span><span class="me-core"></span>${ARROW_SVG}</div>`,
+        iconSize: [44, 44], iconAnchor: [22, 22],
+      }),
       interactive: false, keyboard: false, zIndexOffset: 1000,
     }).addTo(map);
   } else {
@@ -1264,6 +1312,25 @@ function updateUserMarker(point, accuracy) {
     me.circle.setLatLng(point);
     me.circle.setRadius(accuracy);
   }
+}
+
+// Rotates the arrow to the travel direction (degrees, 0 = north); null shows a plain dot.
+function setArrowHeading(degrees) {
+  const element = me.marker && me.marker.getElement && me.marker.getElement();
+  if (!element) return;
+  const wrap = element.querySelector('.me-wrap');
+  const arrow = element.querySelector('.me-arrow');
+  if (!wrap || !arrow) return;
+  if (degrees === null || degrees === undefined) { wrap.classList.remove('has-heading'); return; }
+  wrap.classList.add('has-heading');
+  let next = degrees;
+  if (me.arrowAngle !== null) {
+    // keep the rotation continuous (359 -> 1 must not spin the long way round)
+    const delta = ((degrees - (me.arrowAngle % 360) + 540) % 360) - 180;
+    next = me.arrowAngle + delta;
+  }
+  me.arrowAngle = next;
+  arrow.style.transform = `rotate(${next}deg)`;
 }
 
 function renderBanner(next) {
@@ -1316,6 +1383,7 @@ function onPosition(position) {
   nav.offCount = 0;
   nav.lastIdx = location.index;
   setNavNotice('');
+  updateRemainingLine(location.index, location.t);
 
   const segmentLength = nav.cum[location.index + 1] - nav.cum[location.index];
   const along = nav.cum[location.index] + location.t * segmentLength;
@@ -1509,6 +1577,135 @@ document.addEventListener('visibilitychange', () => {
   if (nav.active && document.visibilityState === 'visible') requestWakeLock();
 });
 
+// ---------- Route drawing: colored line, direction arrows, turn markers, step list ----------
+const ROUTE_COLORS = { orange: '#ff5a1f', blue: '#0b6e99' };
+const TURN_TYPES = new Set([0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13]); // real turns (not "continue straight"/depart/arrive)
+const routeParts = { casing: null, main: null };
+let routeDecor = []; // { layer, idx }: arrows and turn markers; removed once the car has passed them
+
+const routeColor = () => ROUTE_COLORS[$('routeColor').value] || ROUTE_COLORS.orange;
+const routeCasingColor = () => (document.body.classList.contains('night') ? '#0e1420' : '#ffffff');
+
+function restyleRoute() {
+  if (!routeParts.main) return;
+  routeParts.main.setStyle({ color: routeColor() });
+  routeParts.casing.setStyle({ color: routeCasingColor() });
+}
+
+// Points along the route for the small direction chevrons: [{ point, bearing, idx }]
+function routeArrowPoints(latlngs, spacing) {
+  const result = [];
+  let travelled = 0;
+  let nextAt = spacing / 2;
+  for (let i = 0; i < latlngs.length - 1; i++) {
+    const segment = map.distance(latlngs[i], latlngs[i + 1]);
+    while (segment > 0 && travelled + segment >= nextAt) {
+      const t = (nextAt - travelled) / segment;
+      result.push({
+        point: [latlngs[i][0] + (latlngs[i + 1][0] - latlngs[i][0]) * t, latlngs[i][1] + (latlngs[i + 1][1] - latlngs[i][1]) * t],
+        bearing: bearingBetween(latlngs[i], latlngs[i + 1]),
+        idx: i,
+      });
+      nextAt += spacing;
+    }
+    travelled += segment;
+  }
+  return result;
+}
+
+function drawRoute(route, normalRoute) {
+  routeLayer.clearLayers();
+  routeDecor = [];
+  if (normalRoute) {
+    L.polyline(normalRoute.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8, interactive: false }).addTo(routeLayer);
+  }
+  const lineStyle = { lineCap: 'round', lineJoin: 'round', interactive: false };
+  routeParts.casing = L.polyline(route.latlngs, { ...lineStyle, color: routeCasingColor(), weight: 13, opacity: 0.95 }).addTo(routeLayer);
+  routeParts.main = L.polyline(route.latlngs, { ...lineStyle, color: routeColor(), weight: 8 }).addTo(routeLayer);
+
+  // small white chevrons showing the driving direction
+  const total = route.latlngs.slice(1).reduce((sum, p, i) => sum + map.distance(route.latlngs[i], p), 0);
+  routeArrowPoints(route.latlngs, Math.max(250, total / 70)).forEach(({ point, bearing, idx }) => {
+    const icon = L.divIcon({
+      className: '',
+      html: `<svg class="route-arrow" viewBox="0 0 16 16" style="transform: rotate(${Math.round(bearing)}deg)"><path d="M3 11 L8 4 L13 11" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      iconSize: [16, 16], iconAnchor: [8, 8],
+    });
+    const marker = L.marker(point, { icon, interactive: false, keyboard: false }).addTo(routeLayer);
+    routeDecor.push({ layer: marker, idx });
+  });
+
+  // a badge at every turn; tapping it shows the instruction
+  (route.steps || []).forEach((step) => {
+    if (!TURN_TYPES.has(step.type) || !route.latlngs[step.startIdx]) return;
+    const icon = L.divIcon({ className: '', html: `<div class="turn-badge">${TURN_ICON[step.type] || '↑'}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
+    const marker = L.marker(route.latlngs[step.startIdx], { icon, keyboard: false }).addTo(routeLayer);
+    const { text, street } = describeStep(step);
+    const popup = document.createElement('div');
+    popup.textContent = `${capitalize(text)}${street ? ` · ${street}` : ''}${step.distance ? ` · ${formatDistance(step.distance)}` : ''}`;
+    marker.bindPopup(popup);
+    routeDecor.push({ layer: marker, idx: step.startIdx });
+  });
+  return routeParts.main;
+}
+
+// While driving, the part of the route that is already behind returns to the map's own colors.
+function updateRemainingLine(index, t) {
+  if (!routeParts.main || !nav.route.length) return;
+  const a = nav.route[index];
+  const b = nav.route[index + 1] || a;
+  const here = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+  const remaining = [here, ...nav.route.slice(index + 1)];
+  routeParts.main.setLatLngs(remaining);
+  routeParts.casing.setLatLngs(remaining);
+  routeDecor = routeDecor.filter((item) => {
+    if (item.idx <= index) { routeLayer.removeLayer(item.layer); return false; }
+    return true;
+  });
+}
+
+// Rows of the written directions: [{ icon, text, dist, idx }]
+function buildStepItems(steps) {
+  return (steps || []).map((step) => {
+    const { text, street } = describeStep(step);
+    return {
+      icon: TURN_ICON[step.type] || '↑',
+      text: `${capitalize(text)}${street ? ` · ${street}` : ''}`,
+      dist: step.type === 10 || !step.distance ? '' : formatDistance(step.distance),
+      idx: step.startIdx,
+    };
+  });
+}
+
+function renderSteps(route) {
+  const items = buildStepItems(route.steps);
+  const list = $('stepsList');
+  list.textContent = '';
+  items.forEach((item) => {
+    const li = document.createElement('li');
+    const icon = document.createElement('span');
+    icon.className = 'step-icon';
+    icon.textContent = item.icon;
+    const text = document.createElement('span');
+    text.textContent = item.text;
+    const dist = document.createElement('span');
+    dist.className = 'step-dist';
+    dist.textContent = item.dist;
+    li.append(icon, text, dist);
+    li.addEventListener('click', () => {
+      if (route.latlngs[item.idx]) map.setView(route.latlngs[item.idx], Math.max(map.getZoom(), 16));
+    });
+    list.appendChild(li);
+  });
+  $('stepsSummary').textContent = `Yol tarifi · ${items.length} adım`;
+  $('stepsBox').hidden = !items.length;
+}
+
+$('routeColor').addEventListener('change', (event) => {
+  storageSet(STORAGE_KEYS.routeColor, event.target.value);
+  restyleRoute();
+});
+
 // ---------- Hand the route over to Yandex Maps (yandex.com.tr/maps) ----------
 // Picks the points that best describe the route's shape (Ramer-Douglas-Peucker style),
 // so Yandex follows our avoiding route instead of choosing its own way through a checkpoint.
@@ -1635,6 +1832,8 @@ function onGpsFix(position) {
   me.coords = position.coords;
   updateUserMarker(point, accuracy);
   updateHeading(point, heading, speed);
+  const shownHeading = getHeading();
+  setArrowHeading(shownHeading !== null ? shownHeading : me.heading);
   checkZoneProximity(point);
   if (nav.active) onPosition(position);
 }
@@ -1733,6 +1932,11 @@ $('whereBtn').addEventListener('click', whereAmI);
 // Ending a route removes the line and the destination from the map.
 function clearRoute() {
   routeLayer.clearLayers();
+  routeParts.main = null;
+  routeParts.casing = null;
+  routeDecor = [];
+  $('stepsBox').hidden = true;
+  $('stepsList').textContent = '';
   state.lastRoute = null;
   state.lastSteps = null;
   state.lastDuration = 0;
@@ -1743,17 +1947,33 @@ function clearRoute() {
 }
 $('clearRouteBtn').addEventListener('click', () => { clearRoute(); setStatus('Rota temizlendi.'); });
 
-function setNight(on, save = true) {
-  document.body.classList.toggle('night', on);
-  $('nightToggle').checked = on;
-  if (save) storageSet(STORAGE_KEYS.night, on ? '1' : '0');
+// Dark mode: automatic (evening and night), always on, or always off.
+let themeMode = 'auto';
+const isNightHour = (hour) => hour >= 18 || hour < 7;
+const resolveNight = (mode, hour) => mode === 'dark' || (mode === 'auto' && isNightHour(hour));
+
+function applyTheme() {
+  const night = resolveNight(themeMode, new Date().getHours());
+  document.body.classList.toggle('night', night);
+  $('themeBtn').textContent = night ? '☀' : '☾';
+  $('themeBtn').setAttribute('aria-label', night ? 'Aydınlık moda geç' : 'Karanlık moda geç');
+  restyleRoute();
+}
+
+function setThemeMode(mode, save = true) {
+  themeMode = mode;
+  $('themeSelect').value = mode;
+  if (save) storageSet(STORAGE_KEYS.theme, mode);
+  applyTheme();
 }
 function setBeep(on, save = true) {
   nav.beepOn = on;
   $('beepToggle').checked = on;
   if (save) storageSet(STORAGE_KEYS.beep, on ? '1' : '0');
 }
-$('nightToggle').addEventListener('change', (event) => setNight(event.target.checked));
+$('themeSelect').addEventListener('change', (event) => setThemeMode(event.target.value));
+$('themeBtn').addEventListener('click', () => setThemeMode(document.body.classList.contains('night') ? 'light' : 'dark'));
+setInterval(applyTheme, 60000);
 $('beepToggle').addEventListener('change', (event) => setBeep(event.target.checked));
 
 // ---------- Init ----------
@@ -1765,7 +1985,12 @@ updateSearchUi();
   const savedVolume = storageGet(STORAGE_KEYS.volume);
   setVolume(savedVolume === null ? 100 : savedVolume, false);
 }
-setNight(storageGet(STORAGE_KEYS.night) === '1', false);
+{
+  const savedColor = storageGet(STORAGE_KEYS.routeColor);
+  if (savedColor) $('routeColor').value = savedColor;
+  const oldNight = storageGet(STORAGE_KEYS.night); // setting from an older version
+  setThemeMode(storageGet(STORAGE_KEYS.theme) || (oldNight === '1' ? 'dark' : 'auto'), false);
+}
 setBeep(storageGet(STORAGE_KEYS.beep) !== '0', false);
 useGpsAsStart();
 startTracking();
