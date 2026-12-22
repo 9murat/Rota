@@ -138,6 +138,14 @@
 
     <div class="group" id="zoneGroup">
       <p class="label">Çevirme noktası ayarı</p>
+      <select id="zoneLength" aria-label="Çevirme şekli ve yol boyunca uzunluk">
+        <option value="0" selected>Daire (tek nokta)</option>
+        <option value="300">Yol boyunca 300 m</option>
+        <option value="500">Yol boyunca 500 m</option>
+        <option value="1000">Yol boyunca 1 km</option>
+        <option value="1500">Yol boyunca 1,5 km</option>
+      </select>
+      <p class="hint">Yol boyunca seçerseniz nokta en yakın yola oturur, yolun iki yanında 150 m genişlik uygulanır. "m" ayarı sadece daire içindir.</p>
       <div class="row">
         <select id="radius" aria-label="Daire yarıçapı">
           <option value="200">200 m</option>
@@ -216,6 +224,13 @@
   <p class="navNotice" id="navNotice" role="status" aria-live="polite"></p>
   <div class="navStats" id="navStats"></div>
   <div class="navZonePanel" id="navZonePanel" hidden>
+    <select id="navLength" aria-label="Çevirme şekli ve yol boyunca uzunluk">
+      <option value="0" selected>Daire (tek nokta)</option>
+      <option value="300">Yol boyunca 300 m</option>
+      <option value="500">Yol boyunca 500 m</option>
+      <option value="1000">Yol boyunca 1 km</option>
+      <option value="1500">Yol boyunca 1,5 km</option>
+    </select>
     <div class="row">
       <select id="navRadius" aria-label="Daire yarıçapı">
         <option value="200">200 m</option>
@@ -270,6 +285,7 @@ const STORAGE_KEYS = {
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
+const ROAD_HALF_WIDTH_METERS = 150;   // checkpoints along a road cover this far on each side of it
 const OFF_ROUTE_METERS = 60;      // farther than this from the route counts as off-route
 const REJOIN_METERS = 40;         // closer than this lets us re-lock onto the route
 const MAX_ACCURACY_METERS = 80;   // ignore GPS fixes worse than this
@@ -370,12 +386,106 @@ function distanceToSegmentMeters(point, a, b) {
   return projectToSegment(point, a, b).distance;
 }
 
+const isRoadZone = (zone) => zone.shape === 'road' && Array.isArray(zone.path) && zone.path.length > 1;
+const zoneRadius = (zone) => (isRoadZone(zone) ? zone.halfWidth : zone.radius);
+
+// Points used for distance tests: the centre of a circle, or a dense sample (every ~25 m) of a road stretch.
+function zoneSamplePoints(zone) {
+  if (!isRoadZone(zone)) return [[zone.lat, zone.lng]];
+  const samples = [];
+  for (let i = 0; i < zone.path.length - 1; i++) {
+    const a = zone.path[i];
+    const b = zone.path[i + 1];
+    const steps = Math.max(1, Math.ceil(map.distance(a, b) / 25));
+    for (let k = 0; k < steps; k++) {
+      const t = k / steps;
+      samples.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    }
+  }
+  samples.push(zone.path[zone.path.length - 1]);
+  return samples;
+}
+
+// The part of the zone closest to a point (used for "20 metre sağ tarafta" warnings).
+function nearestPointOnZone(point, zone) {
+  let best = [zone.lat, zone.lng];
+  let bestDistance = Infinity;
+  zoneSamplePoints(zone).forEach((sample) => {
+    const d = map.distance(point, sample);
+    if (d < bestDistance) { bestDistance = d; best = sample; }
+  });
+  return best;
+}
+
 function routeHitsZone(latlngs, zone) {
-  const center = [zone.lat, zone.lng];
+  const radius = zoneRadius(zone);
+  const samples = zoneSamplePoints(zone);
+  const padLat = radius / 111320;
+  const padLng = radius / (111320 * Math.cos((samples[0][0] * Math.PI) / 180));
+  const minLat = Math.min(...samples.map((p) => p[0])) - padLat;
+  const maxLat = Math.max(...samples.map((p) => p[0])) + padLat;
+  const minLng = Math.min(...samples.map((p) => p[1])) - padLng;
+  const maxLng = Math.max(...samples.map((p) => p[1])) + padLng;
   for (let i = 0; i < latlngs.length - 1; i++) {
-    if (distanceToSegmentMeters(center, latlngs[i], latlngs[i + 1]) <= zone.radius) return true;
+    const a = latlngs[i];
+    const b = latlngs[i + 1];
+    // quick reject: the route segment is entirely outside the zone's bounding box
+    if (Math.max(a[0], b[0]) < minLat || Math.min(a[0], b[0]) > maxLat) continue;
+    if (Math.max(a[1], b[1]) < minLng || Math.min(a[1], b[1]) > maxLng) continue;
+    for (const sample of samples) {
+      if (distanceToSegmentMeters(sample, a, b) <= radius) return true;
+    }
   }
   return false;
+}
+
+const signedArea = (ring) => ring.reduce((sum, p, i) => {
+  const q = ring[(i + 1) % ring.length];
+  return sum + (p[0] * q[1] - q[0] * p[1]);
+}, 0) / 2;
+
+// Polygons sent to the route planner ([lng, lat] rings). A road stretch becomes simple rectangles
+// along each section plus round joints, which avoids invalid (self-crossing) shapes on curves.
+function zonePolygons(zone) {
+  if (!isRoadZone(zone)) return [circleToRing(zone)];
+  const w = zone.halfWidth;
+  const k = Math.cos((zone.path[0][0] * Math.PI) / 180);
+  const rings = zone.path.map(([lat, lng]) => circleToRing({ lat, lng, radius: w }, 12));
+  for (let i = 0; i < zone.path.length - 1; i++) {
+    const [lat1, lng1] = zone.path[i];
+    const [lat2, lng2] = zone.path[i + 1];
+    const dx = (lng2 - lng1) * 111320 * k;
+    const dy = (lat2 - lat1) * 111320;
+    const length = Math.hypot(dx, dy);
+    if (length < 1) continue;
+    const offsetLng = ((-dy / length) * w) / (111320 * k);
+    const offsetLat = ((dx / length) * w) / 111320;
+    let corners = [
+      [lng1 + offsetLng, lat1 + offsetLat], [lng2 + offsetLng, lat2 + offsetLat],
+      [lng2 - offsetLng, lat2 - offsetLat], [lng1 - offsetLng, lat1 - offsetLat],
+    ];
+    if (signedArea(corners) < 0) corners = corners.reverse(); // counter-clockwise like the circles
+    rings.push([...corners, corners[0]]);
+  }
+  return rings;
+}
+
+function drawZone(zone) {
+  if (!isRoadZone(zone)) {
+    L.circle([zone.lat, zone.lng], {
+      radius: zone.radius, color: '#d7263d', weight: 2, fillColor: '#d7263d', fillOpacity: 0.2,
+    }).addTo(zoneLayer);
+    return;
+  }
+  zonePolygons(zone).forEach((ring) => {
+    L.polygon(ring.map(([lng, lat]) => [lat, lng]), { stroke: false, fillColor: '#d7263d', fillOpacity: 0.12, interactive: false }).addTo(zoneLayer);
+  });
+  L.polyline(zone.path, { color: '#d7263d', weight: 4, opacity: 0.9, interactive: false }).addTo(zoneLayer);
+}
+
+function zoneSizeText(zone) {
+  if (!isRoadZone(zone)) return `${zone.radius} m`;
+  return zone.length >= 1000 ? `yol boyunca ${String(zone.length / 1000).replace('.', ',')} km` : `yol boyunca ${zone.length} m`;
 }
 
 function isInIstanbul(lat, lng) {
@@ -427,13 +537,11 @@ function renderZones() {
   }
 
   state.zones.forEach((zone, index) => {
-    L.circle([zone.lat, zone.lng], {
-      radius: zone.radius, color: '#d7263d', weight: 2, fillColor: '#d7263d', fillOpacity: 0.2,
-    }).addTo(zoneLayer);
+    drawZone(zone);
 
     const li = document.createElement('li');
     const label = document.createElement('span');
-    label.textContent = `${zone.name || `Nokta ${index + 1}`} · ${zone.radius} m · ${formatTimeLeft(zone.expiresAt)}`;
+    label.textContent = `${zone.name || `Nokta ${index + 1}`} · ${zoneSizeText(zone)} · ${formatTimeLeft(zone.expiresAt)}`;
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'danger';
@@ -467,12 +575,115 @@ function setStatus(message, isError = false) {
 function addZone(lat, lng, name = '') {
   const radius = parseInt($('radius').value, 10);
   const ttlMinutes = parseInt($('ttl').value, 10);
+  const length = parseInt($('zoneLength').value, 10) || 0;
   const label = (name || '').trim();
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  state.zones.push({ id, lat, lng, radius, name: label, expiresAt: Date.now() + ttlMinutes * 60000 });
+  const zone = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    shape: 'circle', lat, lng, radius, name: label,
+    expiresAt: Date.now() + ttlMinutes * 60000,
+  };
+  state.zones.push(zone);
   saveZones();
   renderZones();
-  if (!label) queueZoneNaming(id);
+  if (!label) queueZoneNaming(zone.id);
+  // Returns a promise: a circle is shown at once and becomes a road stretch when the road is found.
+  return length > 0 ? upgradeToRoadZone(zone, length) : Promise.resolve(zone);
+}
+
+// ---------- Checkpoints along a road ("Yol boyunca") ----------
+const ROAD_CLASS_RANK = {
+  motorway: 0, trunk: 0, primary: 0, secondary: 15, tertiary: 30, unclassified: 45, residential: 45,
+  living_street: 60, motorway_link: 30, trunk_link: 30, primary_link: 30, secondary_link: 40, tertiary_link: 40,
+};
+
+// Ramer-Douglas-Peucker: keeps the shape of a path with as few points as possible.
+function simplifyPath(points, toleranceMeters) {
+  if (points.length <= 2) return points.slice();
+  let index = -1;
+  let maxDistance = 0;
+  for (let i = 1; i < points.length - 1; i++) {
+    const d = distanceToSegmentMeters(points[i], points[0], points[points.length - 1]);
+    if (d > maxDistance) { maxDistance = d; index = i; }
+  }
+  if (maxDistance <= toleranceMeters) return [points[0], points[points.length - 1]];
+  const left = simplifyPath(points.slice(0, index + 1), toleranceMeters);
+  const right = simplifyPath(points.slice(index), toleranceMeters);
+  return left.slice(0, -1).concat(right);
+}
+
+// The stretch of `line` that is `length` meters long and centred on the point of the line nearest to `point`.
+function sliceAlong(line, point, length) {
+  const cum = [0];
+  for (let i = 1; i < line.length; i++) cum.push(cum[i - 1] + map.distance(line[i - 1], line[i]));
+  const total = cum[cum.length - 1];
+  let best = { distance: Infinity, along: 0 };
+  for (let i = 0; i < line.length - 1; i++) {
+    const r = projectToSegment(point, line[i], line[i + 1]);
+    if (r.distance < best.distance) best = { distance: r.distance, along: cum[i] + r.t * (cum[i + 1] - cum[i]) };
+  }
+  let from = best.along - length / 2;
+  let to = best.along + length / 2;
+  if (from < 0) { to = Math.min(total, to - from); from = 0; }
+  if (to > total) { from = Math.max(0, from - (to - total)); to = total; }
+
+  const at = (d) => {
+    for (let i = 0; i < line.length - 1; i++) {
+      if (d <= cum[i + 1] || i === line.length - 2) {
+        const span = cum[i + 1] - cum[i] || 1;
+        const t = Math.min(1, Math.max(0, (d - cum[i]) / span));
+        return [line[i][0] + (line[i + 1][0] - line[i][0]) * t, line[i][1] + (line[i + 1][1] - line[i][1]) * t];
+      }
+    }
+    return line[line.length - 1];
+  };
+  const result = [at(from)];
+  for (let i = 1; i < line.length - 1; i++) if (cum[i] > from && cum[i] < to) result.push(line[i]);
+  result.push(at(to));
+  return simplifyPath(result, 15);
+}
+
+// Picks the most suitable road near the point (close, and preferably a major road) and cuts the stretch.
+function pickRoadPath(elements, point, length) {
+  let best = null;
+  elements.forEach((element) => {
+    if (element.type !== 'way' || !element.geometry || element.geometry.length < 2) return;
+    const line = element.geometry.map((node) => [node.lat, node.lon]);
+    let nearest = Infinity;
+    for (let i = 0; i < line.length - 1; i++) nearest = Math.min(nearest, distanceToSegmentMeters(point, line[i], line[i + 1]));
+    const rank = ROAD_CLASS_RANK[(element.tags || {}).highway];
+    const score = nearest + (rank === undefined ? 60 : rank);
+    if (!best || score < best.score) best = { line, score };
+  });
+  return best ? sliceAlong(best.line, point, length) : null;
+}
+
+// Road geometry from OpenStreetMap (Overpass API).
+async function fetchRoadPath(lat, lng, length) {
+  const query = `[out:json][timeout:15];way(around:120,${lat},${lng})["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"];out tags geom;`;
+  const response = await fetch(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = await response.json();
+  return pickRoadPath(data.elements || [], [lat, lng], length);
+}
+
+async function upgradeToRoadZone(zone, length) {
+  try {
+    const path = await fetchRoadPath(zone.lat, zone.lng, length);
+    if (!state.zones.includes(zone)) return zone; // deleted in the meantime
+    if (path && path.length >= 2) {
+      zone.shape = 'road';
+      zone.path = path;
+      zone.halfWidth = ROAD_HALF_WIDTH_METERS;
+      zone.length = length;
+      saveZones();
+      renderZones();
+    } else {
+      setStatus('Yakında yol bulunamadı, daire olarak eklendi.', true);
+    }
+  } catch (error) {
+    setStatus(`Yol bilgisi alınamadı (${error.message}), daire olarak eklendi.`, true);
+  }
+  return zone;
 }
 
 function removeZone(id) {
@@ -609,11 +820,18 @@ function applyLocation(lat, lng, name = '') {
 }
 
 // ---------- Destination search (OpenRouteService geocoding) ----------
+// Where searches are centered: the phone's position, otherwise the middle of the map.
+function searchReference() {
+  if (me.point) return me.point;
+  const center = map.getCenter();
+  return [center.lat, center.lng];
+}
+
 // Each source returns [{ lat, lng, label, name }].
 async function geocodeOrs(query) {
   const key = storageGet(STORAGE_KEYS.apiKey);
   if (!key) return [];
-  const center = map.getCenter();
+  const [refLat, refLng] = searchReference();
   const params = new URLSearchParams({
     api_key: key,
     text: query,
@@ -623,8 +841,8 @@ async function geocodeOrs(query) {
     'boundary.rect.min_lat': String(ISTANBUL_BOUNDS.minLat),
     'boundary.rect.max_lon': String(ISTANBUL_BOUNDS.maxLng),
     'boundary.rect.max_lat': String(ISTANBUL_BOUNDS.maxLat),
-    'focus.point.lon': String(center.lng),
-    'focus.point.lat': String(center.lat),
+    'focus.point.lon': String(refLng),
+    'focus.point.lat': String(refLat),
   });
   const response = await fetch(`${ORS_GEOCODE_URL}?${params}`);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -638,10 +856,10 @@ async function geocodeOrs(query) {
 }
 
 async function geocodeNominatim(query) {
-  const b = ISTANBUL_BOUNDS;
+  const [refLat, refLng] = searchReference();
   const params = new URLSearchParams({
     q: query, format: 'jsonv2', limit: '8', 'accept-language': 'tr', countrycodes: 'tr',
-    viewbox: `${b.minLng},${b.maxLat},${b.maxLng},${b.minLat}`, bounded: '0',
+    viewbox: `${refLng - 0.15},${refLat + 0.12},${refLng + 0.15},${refLat - 0.12}`, bounded: '0',
   });
   const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -674,20 +892,37 @@ async function searchPlaces(query) {
       found.push(place);
     });
   });
-  return found.slice(0, 8);
+  const [refLat, refLng] = searchReference();
+  found.forEach((place) => { place.distance = map.distance([refLat, refLng], [place.lat, place.lng]); });
+  found.sort((a, b) => a.distance - b.distance); // nearest first
+  return found.slice(0, 8).map((place) => ({ ...place, label: `${place.label} · ${formatDistance(place.distance)}` }));
 }
 
 async function searchDestination() {
   const query = $('destQuery').value.trim();
   if (!query) return;
-  setStatus(`Aranıyor: ${query}`);
-  try {
-    const results = await searchPlaces(query);
-    showResults(results);
-    if (results.length) setStatus('Üstteki listeden doğru yeri seçin.');
-  } catch (error) {
-    setStatus(`Adres aranamadı (${error.message}). İnternet bağlantısını kontrol edin.`, true);
+  await searchFromText(query);
+}
+
+// Words in group messages that describe where on the road a checkpoint is, not the place itself.
+const MESSAGE_FILLER = new Set([
+  'karşısı', 'karşısında', 'karşı', 'önü', 'önünde', 'yanı', 'yanında', 'arkası', 'arkasında',
+  'civarı', 'civarında', 'yakını', 'yakınında', 'çıkışı', 'girişi', 'sonrası', 'öncesi', 'altı', 'üstü',
+  'çevirme', 'çevirmesi', 'trafik', 'polis', 'yunus', 'kontrol', 'radar', 'var', 'dikkat',
+]);
+const MESSAGE_DIRECTION = new Set(['yön', 'yönü', 'yönünde', 'istikamet', 'istikameti', 'istikametinde', 'tarafı']);
+
+// "Fatih sanayi karşısı yön Avcılar" -> "Fatih sanayi" ("yön Avcılar" is the driving direction, not a place).
+function cleanSearchText(text) {
+  const words = text.split(/\s+/).filter(Boolean);
+  const kept = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i].toLocaleLowerCase('tr-TR').replace(/[.,;:!?()]/g, '');
+    if (MESSAGE_DIRECTION.has(word)) { i += 1; continue; } // skip the direction word and the place after it
+    if (MESSAGE_FILLER.has(word)) continue;
+    kept.push(words[i]);
   }
+  return kept.join(' ').trim();
 }
 
 // A pasted place card (for example shared from Yandex) has a name and an address but no coordinates.
@@ -706,7 +941,9 @@ function placeQueriesFromText(text) {
   if (!name) return [];
   const parts = address.split(',').map((part) => part.trim()).filter(Boolean);
   const district = parts.length > 1 && /^[iİ]stanbul$/i.test(parts[0]) ? parts[1] : '';
-  const queries = [district ? `${name} ${district}` : name];
+  const base = cleanSearchText(name) || name;
+  const queries = [district ? `${base} ${district}` : base];
+  if (base !== name) queries.push(name); // the original wording as a fallback
   if (address) queries.push(address);
   return queries;
 }
@@ -843,7 +1080,7 @@ async function planRoute(options = {}) {
 
   const coordinates = [[state.start.lng, state.start.lat], [state.dest.lng, state.dest.lat]];
   const avoidHighways = $('avoidHighways').checked;
-  const rings = state.zones.map((zone) => circleToRing(zone));
+  const rings = state.zones.flatMap((zone) => zonePolygons(zone));
 
   try {
     const safe = await fetchRoute(coordinates, rings, avoidHighways, apiKey, true);
@@ -1195,8 +1432,7 @@ function readLocationText(text) {
 
 // Adds a checkpoint while navigating; the route is recalculated only if the remaining route passes through it.
 async function addZoneDuringNavigation(lat, lng) {
-  addZone(lat, lng);
-  const zone = state.zones[state.zones.length - 1];
+  const zone = await addZone(lat, lng);
   const remaining = nav.route.slice(Math.max(0, nav.lastIdx));
   if (!routeHitsZone(remaining, zone)) {
     setNavNotice('Çevirme noktası eklendi. Mevcut rota bu noktaya uğramıyor.');
@@ -1236,9 +1472,10 @@ $('navBtn').addEventListener('click', startNavigation);
 $('navZoneBtn').addEventListener('click', () => {
   const panel = $('navZonePanel');
   panel.hidden = !panel.hidden;
-  if (!panel.hidden) { $('navRadius').value = $('radius').value; $('navTtl').value = $('ttl').value; }
+  if (!panel.hidden) { $('navRadius').value = $('radius').value; $('navTtl').value = $('ttl').value; $('navLength').value = $('zoneLength').value; }
 });
 $('navRadius').addEventListener('change', (event) => { $('radius').value = event.target.value; });
+$('navLength').addEventListener('change', (event) => { $('zoneLength').value = event.target.value; });
 $('navTtl').addEventListener('change', (event) => { $('ttl').value = event.target.value; });
 $('navZoneCloseBtn').addEventListener('click', () => { $('navZonePanel').hidden = true; });
 $('navZoneAddBtn').addEventListener('click', async () => {
@@ -1360,7 +1597,7 @@ const alerted = new Map(); // zone id -> distances already announced
 function checkZoneProximity(point) {
   const heading = getHeading();
   state.zones.forEach((zone) => {
-    const zonePoint = [zone.lat, zone.lng];
+    const zonePoint = nearestPointOnZone(point, zone);
     const distance = map.distance(point, zonePoint);
     if (distance > ALERT_RESET_METERS) { alerted.delete(zone.id); return; }
 
