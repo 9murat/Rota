@@ -125,6 +125,7 @@
   .steps li { display: grid; grid-template-columns: 32px 1fr auto; gap: 10px; align-items: center; padding: 8px 10px; border-radius: 12px; background: var(--paper); cursor: pointer; }
   .steps .step-icon { font-size: 1.3rem; text-align: center; font-weight: 800; }
   .steps .step-dist { color: var(--muted); font-size: .9rem; white-space: nowrap; }
+  .fab[aria-pressed="true"] { background: var(--route); color: #fff; }
 </style>
 </head>
 <body>
@@ -142,6 +143,7 @@
 <div class="fabs">
   <button id="locateBtn" class="fab" type="button" aria-label="Konumuma git">⌖</button>
   <button id="whereBtn" class="fab fab-text" type="button" aria-label="Hangi mahalledeyim">Nerede?</button>
+  <button id="trafficBtn" class="fab fab-text" type="button" aria-pressed="false" aria-label="Trafik yoğunluğunu göster">Trafik</button>
   <button id="themeBtn" class="fab" type="button" aria-label="Karanlık moda geç">☾</button>
 </div>
 
@@ -231,6 +233,12 @@
           <input id="apiKey" type="password" placeholder="OpenRouteService anahtarı" autocomplete="off" aria-label="API anahtarı">
           <button id="saveKeyBtn" type="button" style="flex:0 0 auto">Kaydet</button>
         </div>
+        <p class="label">TomTom anahtarı (trafik)</p>
+        <div class="row">
+          <input id="tomtomKey" type="password" placeholder="TomTom API anahtarı" autocomplete="off" aria-label="TomTom API anahtarı">
+          <button id="saveTomtomBtn" type="button" style="flex:0 0 auto">Kaydet</button>
+        </div>
+        <p class="hint">Trafik verisi © TomTom. Anahtar sadece bu telefonda saklanır.</p>
         <label class="check"><input id="beepToggle" type="checkbox" checked> Konuşmadan önce uyarı sesi (bip) çal</label>
         <p class="label">Görünüm</p>
         <select id="themeSelect" aria-label="Görünüm">
@@ -321,6 +329,9 @@ const STORAGE_KEYS = {
   night: 'routeAssistant.night.v1',
   theme: 'routeAssistant.theme.v1',
   routeColor: 'routeAssistant.routeColor.v1',
+  tomtomKey: 'routeAssistant.tomtomKey.v1',
+  traffic: 'routeAssistant.traffic.v1',
+  trafficUsage: 'routeAssistant.trafficUsage.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -343,6 +354,7 @@ const state = {
   lastRoute: null,    // latlngs of the last avoiding route
   lastSteps: null,    // turn steps of the last avoiding route
   lastDuration: 0,    // seconds
+  traffic: false,     // traffic layer and traffic-colored route
 };
 
 const nav = {
@@ -388,6 +400,11 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; OpenStreetMap contributors',
 }).addTo(map);
+
+// Traffic tiles get their own pane so the night-mode color filter (applied to the base map) does not change their colors.
+map.createPane('trafficPane');
+map.getPane('trafficPane').style.zIndex = 250;
+map.getPane('trafficPane').style.pointerEvents = 'none';
 
 const zoneLayer = L.layerGroup().addTo(map);
 const pointLayer = L.layerGroup().addTo(map);
@@ -1135,6 +1152,7 @@ async function planRoute(options = {}) {
     state.lastDuration = safe.duration;
     $('yandexBtn').disabled = false;
     renderSteps(safe);
+    applyTrafficColors(safe);
 
     const hits = state.zones.filter((zone) => routeHitsZone(normal.latlngs, zone)).length;
     const extra = formatMin(safe.duration) - formatMin(normal.duration);
@@ -1579,20 +1597,53 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- Route drawing: colored line, direction arrows, turn markers, step list ----------
 const ROUTE_COLORS = { orange: '#ff5a1f', blue: '#0b6e99' };
+const TRAFFIC_COLORS = { free: '#2fbf5b', slow: '#ffd21f', heavy: '#ff7a1a', jam: '#e0262b' };
 const TURN_TYPES = new Set([0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13]); // real turns (not "continue straight"/depart/arrive)
-const routeParts = { casing: null, main: null };
+const TRAFFIC_MAX_SAMPLES = 30;     // traffic lookups per route
+const TRAFFIC_DAILY_LIMIT = 2000;   // TomTom's free plan allows about 2,500 per day
+const routeParts = { casing: null, runs: null, latlngs: [], colors: null, startIndex: 0, here: null };
 let routeDecor = []; // { layer, idx }: arrows and turn markers; removed once the car has passed them
+
+function resetRouteParts() {
+  routeParts.casing = null;
+  routeParts.runs = null;
+  routeParts.latlngs = [];
+  routeParts.colors = null;
+  routeParts.startIndex = 0;
+  routeParts.here = null;
+}
 
 const routeColor = () => ROUTE_COLORS[$('routeColor').value] || ROUTE_COLORS.orange;
 const routeCasingColor = () => (document.body.classList.contains('night') ? '#0e1420' : '#ffffff');
 
-function restyleRoute() {
-  if (!routeParts.main) return;
-  routeParts.main.setStyle({ color: routeColor() });
-  routeParts.casing.setStyle({ color: routeCasingColor() });
+// Draws the part of the route that is still ahead, in runs of equal color (traffic colors when known).
+function renderRouteRuns(startIndex = 0, here = null) {
+  if (!routeParts.runs) return;
+  routeParts.startIndex = startIndex;
+  routeParts.here = here;
+  routeParts.runs.clearLayers();
+  const points = routeParts.latlngs;
+  const base = routeColor();
+  const first = here || points[startIndex];
+  const style = (color) => ({ color, weight: 8, lineCap: 'round', lineJoin: 'round', interactive: false });
+  let run = null;
+  const flush = () => { if (run && run.points.length > 1) L.polyline(run.points, style(run.color)).addTo(routeParts.runs); };
+  for (let i = startIndex; i < points.length - 1; i++) {
+    const color = (routeParts.colors && routeParts.colors[i]) || base;
+    if (!run || run.color !== color) { flush(); run = { color, points: [i === startIndex ? first : points[i]] }; }
+    run.points.push(points[i + 1]);
+  }
+  flush();
+  routeParts.casing.setLatLngs([first, ...points.slice(startIndex + 1)]);
 }
 
-// Points along the route for the small direction chevrons: [{ point, bearing, idx }]
+function restyleRoute() {
+  if (!routeParts.runs) return;
+  routeParts.casing.setStyle({ color: routeCasingColor() });
+  renderRouteRuns(routeParts.startIndex, routeParts.here);
+}
+
+// Points along the route every `spacing` meters: [{ point, bearing, idx, distance }]
 function routeArrowPoints(latlngs, spacing) {
   const result = [];
   let travelled = 0;
@@ -1605,6 +1656,7 @@ function routeArrowPoints(latlngs, spacing) {
         point: [latlngs[i][0] + (latlngs[i + 1][0] - latlngs[i][0]) * t, latlngs[i][1] + (latlngs[i + 1][1] - latlngs[i][1]) * t],
         bearing: bearingBetween(latlngs[i], latlngs[i + 1]),
         idx: i,
+        distance: nextAt,
       });
       nextAt += spacing;
     }
@@ -1616,12 +1668,14 @@ function routeArrowPoints(latlngs, spacing) {
 function drawRoute(route, normalRoute) {
   routeLayer.clearLayers();
   routeDecor = [];
+  resetRouteParts();
   if (normalRoute) {
     L.polyline(normalRoute.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8, interactive: false }).addTo(routeLayer);
   }
-  const lineStyle = { lineCap: 'round', lineJoin: 'round', interactive: false };
-  routeParts.casing = L.polyline(route.latlngs, { ...lineStyle, color: routeCasingColor(), weight: 13, opacity: 0.95 }).addTo(routeLayer);
-  routeParts.main = L.polyline(route.latlngs, { ...lineStyle, color: routeColor(), weight: 8 }).addTo(routeLayer);
+  routeParts.latlngs = route.latlngs;
+  routeParts.casing = L.polyline(route.latlngs, { color: routeCasingColor(), weight: 13, opacity: 0.95, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(routeLayer);
+  routeParts.runs = L.layerGroup().addTo(routeLayer);
+  renderRouteRuns(0, null);
 
   // small white chevrons showing the driving direction
   const total = route.latlngs.slice(1).reduce((sum, p, i) => sum + map.distance(route.latlngs[i], p), 0);
@@ -1646,18 +1700,16 @@ function drawRoute(route, normalRoute) {
     marker.bindPopup(popup);
     routeDecor.push({ layer: marker, idx: step.startIdx });
   });
-  return routeParts.main;
+  return routeParts.casing;
 }
 
 // While driving, the part of the route that is already behind returns to the map's own colors.
 function updateRemainingLine(index, t) {
-  if (!routeParts.main || !nav.route.length) return;
+  if (!routeParts.runs || !nav.route.length) return;
   const a = nav.route[index];
   const b = nav.route[index + 1] || a;
   const here = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-  const remaining = [here, ...nav.route.slice(index + 1)];
-  routeParts.main.setLatLngs(remaining);
-  routeParts.casing.setLatLngs(remaining);
+  renderRouteRuns(index, here);
   routeDecor = routeDecor.filter((item) => {
     if (item.idx <= index) { routeLayer.removeLayer(item.layer); return false; }
     return true;
@@ -1704,6 +1756,112 @@ function renderSteps(route) {
 $('routeColor').addEventListener('change', (event) => {
   storageSet(STORAGE_KEYS.routeColor, event.target.value);
   restyleRoute();
+});
+
+// ---------- Traffic (TomTom): colored roads on the map and a traffic-colored route ----------
+let trafficLayer = null;
+let trafficTileErrors = 0;
+
+// Speed compared with free-flow speed -> color (null when unknown).
+function trafficColorFor(currentSpeed, freeFlowSpeed, closed) {
+  if (closed) return TRAFFIC_COLORS.jam;
+  if (!freeFlowSpeed || freeFlowSpeed <= 0) return null;
+  const ratio = currentSpeed / freeFlowSpeed;
+  if (ratio >= 0.75) return TRAFFIC_COLORS.free;
+  if (ratio >= 0.5) return TRAFFIC_COLORS.slow;
+  if (ratio >= 0.3) return TRAFFIC_COLORS.heavy;
+  return TRAFFIC_COLORS.jam;
+}
+
+// Counts today's lookups so the free daily allowance is never exceeded.
+function reserveTrafficRequests(count) {
+  const today = new Date().toISOString().slice(0, 10);
+  let usage = {};
+  try { usage = JSON.parse(storageGet(STORAGE_KEYS.trafficUsage) || '{}'); } catch (e) { usage = {}; }
+  if (usage.date !== today) usage = { date: today, count: 0 };
+  if (usage.count + count > TRAFFIC_DAILY_LIMIT) return false;
+  usage.count += count;
+  storageSet(STORAGE_KEYS.trafficUsage, JSON.stringify(usage));
+  return true;
+}
+
+async function fetchFlow(point, key) {
+  const url = `https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json?key=${encodeURIComponent(key)}&point=${point[0]},${point[1]}&unit=KMPH`;
+  const response = await fetch(url);
+  if (!response.ok) return null; // for example: no road segment near this point
+  const data = await response.json();
+  const flow = data && data.flowSegmentData;
+  if (!flow) return null;
+  return { current: flow.currentSpeed, free: flow.freeFlowSpeed, closed: Boolean(flow.roadClosure) };
+}
+
+// Asks for the traffic at a few points along the route and colors the route accordingly.
+async function applyTrafficColors(route) {
+  const key = storageGet(STORAGE_KEYS.tomtomKey);
+  if (!state.traffic || !key || !routeParts.runs) return;
+  const latlngs = route.latlngs;
+  const cum = [0];
+  for (let i = 1; i < latlngs.length; i++) cum.push(cum[i - 1] + map.distance(latlngs[i - 1], latlngs[i]));
+  const spacing = Math.max(500, cum[cum.length - 1] / TRAFFIC_MAX_SAMPLES);
+  const samples = routeArrowPoints(latlngs, spacing);
+  if (!samples.length) return;
+  if (!reserveTrafficRequests(samples.length)) {
+    setStatus('Bugünlük trafik sorgu sınırına yaklaşıldı, rota trafik renkleri yarın tekrar çalışır.', true);
+    return;
+  }
+  const flows = [];
+  for (let i = 0; i < samples.length; i += 5) {
+    const batch = samples.slice(i, i + 5);
+    flows.push(...await Promise.all(batch.map((sample) => fetchFlow(sample.point, key).catch(() => null))));
+  }
+  if (routeParts.latlngs !== latlngs) return; // another route was drawn in the meantime
+  const known = samples
+    .map((sample, i) => ({ distance: sample.distance, color: flows[i] ? trafficColorFor(flows[i].current, flows[i].free, flows[i].closed) : null }))
+    .filter((item) => item.color);
+  if (!known.length) return;
+  routeParts.colors = latlngs.slice(0, -1).map((_, i) => {
+    const middle = (cum[i] + cum[i + 1]) / 2;
+    let best = null;
+    known.forEach((item) => { if (!best || Math.abs(item.distance - middle) < Math.abs(best.distance - middle)) best = item; });
+    return best && Math.abs(best.distance - middle) <= spacing * 1.5 ? best.color : null;
+  });
+  renderRouteRuns(routeParts.startIndex, routeParts.here);
+}
+
+function updateTrafficLayer() {
+  if (trafficLayer) { map.removeLayer(trafficLayer); trafficLayer = null; }
+  const key = storageGet(STORAGE_KEYS.tomtomKey);
+  if (!state.traffic || !key) return;
+  trafficTileErrors = 0;
+  trafficLayer = L.tileLayer(
+    `https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}&thickness=8&tileSize=256`,
+    { pane: 'trafficPane', maxZoom: 19, opacity: 0.9, attribution: '&copy; TomTom' }
+  ).addTo(map);
+  trafficLayer.on('tileerror', () => {
+    trafficTileErrors += 1;
+    if (trafficTileErrors === 6) setStatus('Trafik katmanı yüklenemedi. TomTom anahtarını ve anahtarın Traffic ürününü kontrol edin.', true);
+  });
+}
+
+function setTraffic(on, save = true) {
+  if (on && !storageGet(STORAGE_KEYS.tomtomKey)) {
+    setStatus('Trafik için önce Ayarlar bölümüne TomTom anahtarını girin.', true);
+    on = false;
+  }
+  state.traffic = on;
+  $('trafficBtn').setAttribute('aria-pressed', String(on));
+  if (save) storageSet(STORAGE_KEYS.traffic, on ? '1' : '0');
+  updateTrafficLayer();
+  if (on && state.lastRoute) applyTrafficColors({ latlngs: state.lastRoute });
+  if (!on && routeParts.runs) { routeParts.colors = null; renderRouteRuns(routeParts.startIndex, routeParts.here); }
+}
+
+$('trafficBtn').addEventListener('click', () => setTraffic(!state.traffic));
+$('saveTomtomBtn').addEventListener('click', () => {
+  storageSet(STORAGE_KEYS.tomtomKey, $('tomtomKey').value.trim());
+  setStatus('TomTom anahtarı kaydedildi.');
+  updateTrafficLayer();
+  if (state.traffic && state.lastRoute) applyTrafficColors({ latlngs: state.lastRoute });
 });
 
 // ---------- Hand the route over to Yandex Maps (yandex.com.tr/maps) ----------
@@ -1932,8 +2090,7 @@ $('whereBtn').addEventListener('click', whereAmI);
 // Ending a route removes the line and the destination from the map.
 function clearRoute() {
   routeLayer.clearLayers();
-  routeParts.main = null;
-  routeParts.casing = null;
+  resetRouteParts();
   routeDecor = [];
   $('stepsBox').hidden = true;
   $('stepsList').textContent = '';
@@ -1990,6 +2147,8 @@ updateSearchUi();
   if (savedColor) $('routeColor').value = savedColor;
   const oldNight = storageGet(STORAGE_KEYS.night); // setting from an older version
   setThemeMode(storageGet(STORAGE_KEYS.theme) || (oldNight === '1' ? 'dark' : 'auto'), false);
+  $('tomtomKey').value = storageGet(STORAGE_KEYS.tomtomKey) || '';
+  setTraffic(storageGet(STORAGE_KEYS.traffic) === '1', false);
 }
 setBeep(storageGet(STORAGE_KEYS.beep) !== '0', false);
 useGpsAsStart();
