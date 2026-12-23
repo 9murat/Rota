@@ -6,6 +6,8 @@
 <title>Rota Asistanı</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<!-- Optional map rotation (used only when "Gidiş yönü yukarı" is selected in the settings) -->
+<script src="https://cdn.jsdelivr.net/npm/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
 <style>
   :root {
     --ink: #14213d; --muted: #5b6577; --paper: #f1f4f9; --card: #ffffff; --line: #e1e6ef;
@@ -42,7 +44,8 @@
   #results li button { width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; font-weight: 500; }
 
   /* Floating buttons */
-  .fabs { position: fixed; z-index: 900; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 84px); display: grid; gap: 10px; justify-items: end; }
+  .fabs { position: fixed; z-index: 900; left: 12px; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 84px); display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; pointer-events: none; }
+  .fabs > * { pointer-events: auto; }
   .fab { width: 52px; height: 52px; border-radius: 50%; padding: 0; border: 0; box-shadow: var(--shadow); font-size: 1.6rem; line-height: 1; }
   .fab-text { width: auto; height: 44px; min-height: 44px; border-radius: 22px; padding: 0 16px; font-size: .9rem; }
   body.navigating .fabs { top: calc(env(safe-area-inset-top, 0px) + 140px); }
@@ -126,6 +129,12 @@
   .steps .step-icon { font-size: 1.3rem; text-align: center; font-weight: 800; }
   .steps .step-dist { color: var(--muted); font-size: .9rem; white-space: nowrap; }
   .fab[aria-pressed="true"] { background: var(--route); color: #fff; }
+  .fab svg { width: 28px; height: 28px; display: block; }
+  #compassNeedle { display: block; transition: transform .3s linear; }
+  .hazard-badge { width: 26px; height: 26px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 14px; border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, .4); background: #ffd21f; color: #14213d; }
+  .hazard-badge.camera { background: #e0262b; color: #fff; }
+  .hazard-badge.crossing { background: #14213d; color: #fff; }
+  .hazard-badge.school { background: #2f95c7; color: #fff; }
 </style>
 </head>
 <body>
@@ -145,6 +154,9 @@
   <button id="whereBtn" class="fab fab-text" type="button" aria-label="Hangi mahalledeyim">Nerede?</button>
   <button id="trafficBtn" class="fab fab-text" type="button" aria-pressed="false" aria-label="Trafik yoğunluğunu göster">Trafik</button>
   <button id="themeBtn" class="fab" type="button" aria-label="Karanlık moda geç">☾</button>
+  <button id="compassBtn" class="fab" type="button" hidden aria-pressed="true" aria-label="Kuzeye hizala">
+    <span id="compassNeedle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 L17.5 14 L12 11.5 L6.5 14 Z" fill="#d7263d"/><path d="M12 22 L6.5 10 L12 12.5 L17.5 10 Z" fill="currentColor" opacity=".55"/></svg></span>
+  </button>
 </div>
 
 <div class="toast" id="toast" role="alert" hidden></div>
@@ -251,6 +263,13 @@
           <option value="orange" selected>Turuncu</option>
           <option value="blue">Mavi</option>
         </select>
+        <p class="label">Harita yönü</p>
+        <select id="orientSelect" aria-label="Harita yönü">
+          <option value="north" selected>Kuzey yukarı (sabit)</option>
+          <option value="heading">Gidiş yönü yukarı (deneysel)</option>
+        </select>
+        <p class="hint">Değiştirince sayfa yenilenir. Gidiş yönü yukarıdayken harita döner, sokak yazıları yan veya ters görünebilir.</p>
+        <label class="check"><input id="hazardToggle" type="checkbox" checked> Kasis, okul, hız kamerası, hemzemin geçit uyarıları</label>
         <p class="hint">Harita verisi © OpenStreetMap katkıda bulunanları.</p>
       </div>
     </details>
@@ -332,6 +351,8 @@ const STORAGE_KEYS = {
   tomtomKey: 'routeAssistant.tomtomKey.v1',
   traffic: 'routeAssistant.traffic.v1',
   trafficUsage: 'routeAssistant.trafficUsage.v1',
+  orientation: 'routeAssistant.orientation.v1',
+  hazards: 'routeAssistant.hazards.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -362,6 +383,7 @@ const nav = {
   lastIdx: 0, offCount: 0, follow: true, voiceOn: true, announced: new Set(),
   arrived: false, introSpoken: false, wakeLock: null, lastPos: null,
   rerouting: false, lastRerouteAt: 0, pickZone: false, volume: 1, beepOn: true,
+  hazardAnnounced: new Set(),
 };
 
 // Live phone position (tracked from the moment the app opens)
@@ -395,7 +417,12 @@ function pruneZones() {
 }
 
 // ---------- Map setup ----------
-const map = L.map('map', { zoomControl: false }).setView(ISTANBUL_CENTER, 11);
+// Rotation is only switched on when chosen in the settings (and when the plugin script has loaded).
+const map = L.map('map', {
+  zoomControl: false,
+  rotate: storageGet(STORAGE_KEYS.orientation) === 'heading',
+  bearing: 0, touchRotate: false, shiftKeyRotate: false, rotateControl: false,
+}).setView(ISTANBUL_CENTER, 11);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; OpenStreetMap contributors',
@@ -1153,6 +1180,7 @@ async function planRoute(options = {}) {
     $('yandexBtn').disabled = false;
     renderSteps(safe);
     applyTrafficColors(safe);
+    fetchHazards(safe);
 
     const hits = state.zones.filter((zone) => routeHitsZone(normal.latlngs, zone)).length;
     const extra = formatMin(safe.duration) - formatMin(normal.duration);
@@ -1278,6 +1306,7 @@ function loadNavRoute() {
   nav.lastIdx = 0;
   nav.offCount = 0;
   nav.announced = new Set();
+  nav.hazardAnnounced = new Set();
   nav.arrived = false;
 }
 
@@ -1411,6 +1440,7 @@ function onPosition(position) {
     .toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
   $('navStats').textContent = `${formatKm(remainingMeters)} km · ${Math.max(1, Math.round(remainingSeconds / 60))} dk · Varış ${eta}`;
 
+  checkHazards(along);
   const next = findNextStep(along);
   if (!next) return;
   renderBanner(next);
@@ -1669,6 +1699,8 @@ function drawRoute(route, normalRoute) {
   routeLayer.clearLayers();
   routeDecor = [];
   resetRouteParts();
+  routeHazards = [];
+  hazardRequest += 1;
   if (normalRoute) {
     L.polyline(normalRoute.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8, interactive: false }).addTo(routeLayer);
   }
@@ -1680,12 +1712,13 @@ function drawRoute(route, normalRoute) {
   // small white chevrons showing the driving direction
   const total = route.latlngs.slice(1).reduce((sum, p, i) => sum + map.distance(route.latlngs[i], p), 0);
   routeArrowPoints(route.latlngs, Math.max(250, total / 70)).forEach(({ point, bearing, idx }) => {
+    const spin = mapCanRotate() ? 0 : Math.round(bearing); // with a rotating map the plugin turns the icon instead
     const icon = L.divIcon({
       className: '',
-      html: `<svg class="route-arrow" viewBox="0 0 16 16" style="transform: rotate(${Math.round(bearing)}deg)"><path d="M3 11 L8 4 L13 11" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      html: `<svg class="route-arrow" viewBox="0 0 16 16" style="transform: rotate(${spin}deg)"><path d="M3 11 L8 4 L13 11" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
       iconSize: [16, 16], iconAnchor: [8, 8],
     });
-    const marker = L.marker(point, { icon, interactive: false, keyboard: false }).addTo(routeLayer);
+    const marker = L.marker(point, { icon, interactive: false, keyboard: false, rotation: bearing, rotateWithView: true }).addTo(routeLayer);
     routeDecor.push({ layer: marker, idx });
   });
 
@@ -1864,6 +1897,269 @@ $('saveTomtomBtn').addEventListener('click', () => {
   if (state.traffic && state.lastRoute) applyTrafficColors({ latlngs: state.lastRoute });
 });
 
+// ---------- Road hazards along the route (OpenStreetMap): speed bumps, schools, speed cameras, level crossings ----------
+// announce: distances (m, ascending) at which the warning is spoken; maxOffset: how far from the route a hazard may be; gap: merge radius
+const HAZARD_TYPES = {
+  bump: { label: 'kasis', badge: 'K', maxOffset: 30, announce: [150], gap: 40 },
+  camera: { label: 'hız kamerası', badge: '📷', maxOffset: 45, announce: [150, 400], gap: 60 },
+  crossing: { label: 'hemzemin geçit', badge: '🚆', maxOffset: 30, announce: [100, 300], gap: 60 },
+  school: { label: 'okul çevresi', badge: '🏫', maxOffset: 80, announce: [300], gap: 150 },
+};
+let routeHazards = []; // { type, lat, lng, along, idx, name }
+let hazardRequest = 0;
+
+const hazardsEnabled = () => $('hazardToggle').checked;
+
+function classifyHazard(tags) {
+  if (!tags) return null;
+  if (/^(bump|hump|table|cushion)$/.test(tags.traffic_calming || '')) return 'bump';
+  if (tags.highway === 'speed_camera' || tags.enforcement === 'maxspeed') return 'camera';
+  if (tags.railway === 'level_crossing') return 'crossing';
+  if (tags.amenity === 'school') return 'school';
+  return null;
+}
+
+function buildHazardQuery(points) {
+  const poly = points.map((p) => `${p[0].toFixed(5)},${p[1].toFixed(5)}`).join(',');
+  return '[out:json][timeout:25];('
+    + `nwr["traffic_calming"~"^(bump|hump|table|cushion)$"](around:25,${poly});`
+    + `nwr["highway"="speed_camera"](around:40,${poly});`
+    + `nwr["enforcement"="maxspeed"](around:40,${poly});`
+    + `nwr["railway"="level_crossing"](around:25,${poly});`
+    + `nwr["amenity"="school"](around:60,${poly});`
+    + ');out center tags;';
+}
+
+// Overpass answer -> hazards that really lie along the route, with their distance from the route start.
+function parseHazards(elements, latlngs) {
+  const cum = [0];
+  for (let i = 1; i < latlngs.length; i++) cum.push(cum[i - 1] + map.distance(latlngs[i - 1], latlngs[i]));
+  const found = [];
+  elements.forEach((element) => {
+    const type = classifyHazard(element.tags);
+    if (!type) return;
+    const lat = element.lat !== undefined ? element.lat : (element.center && element.center.lat);
+    const lng = element.lon !== undefined ? element.lon : (element.center && element.center.lon);
+    if (lat === undefined || lng === undefined) return;
+    let best = { distance: Infinity, idx: 0, along: 0 };
+    for (let i = 0; i < latlngs.length - 1; i++) {
+      const a = latlngs[i];
+      const b = latlngs[i + 1];
+      if (Math.min(a[0], b[0]) - lat > 0.002 || lat - Math.max(a[0], b[0]) > 0.002) continue; // far away: skip quickly
+      if (Math.min(a[1], b[1]) - lng > 0.003 || lng - Math.max(a[1], b[1]) > 0.003) continue;
+      const r = projectToSegment([lat, lng], a, b);
+      if (r.distance < best.distance) best = { distance: r.distance, idx: i, along: cum[i] + r.t * (cum[i + 1] - cum[i]) };
+    }
+    if (best.distance <= HAZARD_TYPES[type].maxOffset) {
+      found.push({ type, lat, lng, along: best.along, idx: best.idx, name: (element.tags && element.tags.name) || '' });
+    }
+  });
+  found.sort((x, y) => x.along - y.along);
+  const result = [];
+  found.forEach((hazard) => {
+    const previous = [...result].reverse().find((item) => item.type === hazard.type);
+    if (previous && hazard.along - previous.along < HAZARD_TYPES[hazard.type].gap) return; // the same hazard tagged twice
+    result.push(hazard);
+  });
+  return result;
+}
+
+function hazardSummary(hazards) {
+  const counts = {};
+  hazards.forEach((hazard) => { counts[hazard.type] = (counts[hazard.type] || 0) + 1; });
+  const parts = Object.keys(HAZARD_TYPES).filter((type) => counts[type]).map((type) => `${counts[type]} ${HAZARD_TYPES[type].label}`);
+  return parts.length ? `Rota boyunca: ${parts.join(', ')} (OpenStreetMap kayıtlarına göre)` : 'Rota boyunca kayıtlı kasis, okul veya kamera bulunamadı (OpenStreetMap kayıtlarına göre)';
+}
+
+function drawHazardMarkers() {
+  routeHazards.forEach((hazard) => {
+    const info = HAZARD_TYPES[hazard.type];
+    const icon = L.divIcon({ className: '', html: `<div class="hazard-badge ${hazard.type}">${info.badge}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
+    const marker = L.marker([hazard.lat, hazard.lng], { icon, keyboard: false }).addTo(routeLayer);
+    const popup = document.createElement('div');
+    popup.textContent = `${capitalize(info.label)}${hazard.name ? ` · ${hazard.name}` : ''}`;
+    marker.bindPopup(popup);
+    routeDecor.push({ layer: marker, idx: hazard.idx, hazard: true });
+  });
+}
+
+function clearHazardMarkers() {
+  routeDecor = routeDecor.filter((item) => {
+    if (!item.hazard) return true;
+    routeLayer.removeLayer(item.layer);
+    return false;
+  });
+}
+
+async function fetchHazards(route) {
+  if (!hazardsEnabled()) return;
+  const requestId = ++hazardRequest;
+  const latlngs = route.latlngs;
+  let tolerance = 20;
+  let simple = simplifyPath(latlngs, tolerance);
+  while (simple.length > 150 && tolerance < 320) { tolerance *= 2; simple = simplifyPath(latlngs, tolerance); }
+  try {
+    const response = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `data=${encodeURIComponent(buildHazardQuery(simple))}`,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    if (requestId !== hazardRequest || routeParts.latlngs !== latlngs) return; // another route was drawn meanwhile
+    routeHazards = parseHazards(data.elements || [], latlngs);
+    nav.hazardAnnounced = new Set();
+    drawHazardMarkers();
+    const status = $('status');
+    status.textContent = `${status.textContent}\n${hazardSummary(routeHazards)}`;
+  } catch (error) {
+    if (requestId === hazardRequest) {
+      const status = $('status');
+      status.textContent = `${status.textContent}\nKasis/okul bilgisi alınamadı (${error.message}).`;
+    }
+  }
+}
+
+// While driving: speaks the nearest hazard that has just come within an announcement distance.
+function checkHazards(along) {
+  let due = null;
+  routeHazards.forEach((hazard, i) => {
+    const delta = hazard.along - along;
+    if (delta < -15 || delta > 400) return;
+    const thresholds = HAZARD_TYPES[hazard.type].announce;
+    const threshold = thresholds.find((value) => delta <= value && !nav.hazardAnnounced.has(`${i}:${value}`));
+    if (threshold === undefined) return;
+    if (!due || delta < due.delta) due = { i, hazard, delta, threshold };
+  });
+  if (!due) return;
+  HAZARD_TYPES[due.hazard.type].announce.filter((value) => value >= due.threshold).forEach((value) => nav.hazardAnnounced.add(`${due.i}:${value}`));
+  announceHazard(due.hazard, due.delta);
+}
+
+function announceHazard(hazard, distance) {
+  const info = HAZARD_TYPES[hazard.type];
+  const extra = hazard.type === 'school' ? ', yavaşlayın' : (hazard.type === 'crossing' ? ', dikkat' : '');
+  const text = distance < 40
+    ? `${capitalize(info.label)}${extra}`
+    : `${Math.max(10, Math.round(distance / 10) * 10)} metre sonra ${info.label}${extra}`;
+  showToast(`${info.badge} ${text}`, 'info', 6000);
+  speak(text, 'single');
+}
+
+$('hazardToggle').addEventListener('change', (event) => {
+  storageSet(STORAGE_KEYS.hazards, event.target.checked ? '1' : '0');
+  if (!event.target.checked) { routeHazards = []; hazardRequest += 1; clearHazardMarkers(); }
+  else if (state.lastRoute) fetchHazards({ latlngs: state.lastRoute });
+});
+
+// ---------- Map rotation (experimental): heading-up with a "north up" compass button ----------
+const rotation = { active: true, sign: null, lastAt: 0 };
+
+const mapCanRotate = () => typeof map.setBearing === 'function' && Boolean(map.options.rotate);
+
+function destinationPoint(point, bearingDegrees, meters) {
+  const R = 6371000;
+  const d = meters / R;
+  const br = (bearingDegrees * Math.PI) / 180;
+  const lat1 = (point[0] * Math.PI) / 180;
+  const lng1 = (point[1] * Math.PI) / 180;
+  const lat2 = Math.asin(Math.sin(lat1) * Math.cos(d) + Math.cos(lat1) * Math.sin(d) * Math.cos(br));
+  const lng2 = lng1 + Math.atan2(Math.sin(br) * Math.sin(d) * Math.cos(lat1), Math.cos(d) - Math.sin(lat1) * Math.sin(lat2));
+  return [(lat2 * 180) / Math.PI, (lng2 * 180) / Math.PI];
+}
+
+// Which way does the plugin turn? Returns +1 when setBearing(heading) puts the travel direction at the top of
+// the screen, -1 when setBearing(360 - heading) does. `measure(bearing)` returns the on-screen vector [dx, dy]
+// from the car to a point 200 m ahead after the map was turned to `bearing`.
+function detectRotationSign(heading, measure) {
+  const upness = (bearing) => {
+    const [dx, dy] = measure(bearing);
+    return -dy / (Math.hypot(dx, dy) || 1);
+  };
+  if (upness(heading) > 0.8) return 1;
+  if (upness((360 - heading) % 360) > 0.8) return -1;
+  return -1; // could not tell: assume the common convention
+}
+
+// Real measurement: two invisible markers (the car and a point 200 m ahead) and their on-screen positions.
+function makeProbeMeasure(center, heading) {
+  const make = (point) => L.marker(point, {
+    icon: L.divIcon({ className: '', html: '<i></i>', iconSize: [2, 2], iconAnchor: [1, 1] }),
+    interactive: false, keyboard: false, opacity: 0,
+  }).addTo(map);
+  const here = make(center);
+  const ahead = make(destinationPoint(center, heading, 200));
+  const measure = (bearing) => {
+    map.setBearing(bearing);
+    const a = here.getElement().getBoundingClientRect();
+    const b = ahead.getElement().getBoundingClientRect();
+    return [b.left - a.left, b.top - a.top];
+  };
+  measure.cleanup = () => { map.removeLayer(here); map.removeLayer(ahead); };
+  return measure;
+}
+
+// Screen angle (clockwise from the top) of north: 0 while the map is not rotated.
+function northScreenAngle() {
+  if (!mapCanRotate() || rotation.sign === null) return 0;
+  const bearing = map.getBearing();
+  return rotation.sign === 1 ? -bearing : bearing;
+}
+
+// The golden arrow is not turned by the map, so it needs the direction relative to the screen.
+const arrowScreenAngle = (heading) => heading + northScreenAngle();
+
+function updateCompass() {
+  $('compassNeedle').style.transform = `rotate(${northScreenAngle()}deg)`;
+  $('compassBtn').setAttribute('aria-pressed', String(rotation.active));
+}
+
+// Turns the map (smoothly, at most 35 degrees per step) so the driving direction points up.
+function updateHeadingUp(heading) {
+  if (!mapCanRotate() || !rotation.active || heading === null) return;
+  if (nav.active && !nav.follow) return; // the driver is looking around the map
+  const now = Date.now();
+  if (now - rotation.lastAt < 400) return;
+  rotation.lastAt = now;
+  if (rotation.sign === null) {
+    let measure = null;
+    try {
+      measure = makeProbeMeasure(me.point, heading);
+      rotation.sign = detectRotationSign(heading, measure);
+    } catch (e) {
+      rotation.sign = -1;
+    } finally {
+      if (measure && measure.cleanup) measure.cleanup();
+    }
+  }
+  const target = rotation.sign === 1 ? heading : (360 - heading) % 360;
+  const current = map.getBearing();
+  const delta = ((target - current + 540) % 360) - 180;
+  if (Math.abs(delta) < 2) return;
+  map.setBearing((((current + Math.max(-35, Math.min(35, delta))) % 360) + 360) % 360);
+  updateCompass();
+}
+
+function initRotation() {
+  const wanted = storageGet(STORAGE_KEYS.orientation) === 'heading';
+  if (wanted && !mapCanRotate()) setStatus('Harita döndürme eklentisi yüklenemedi, harita kuzey yukarı çalışıyor.', true);
+  $('compassBtn').hidden = !mapCanRotate();
+  updateCompass();
+}
+
+$('compassBtn').addEventListener('click', () => {
+  if (!mapCanRotate()) return;
+  rotation.active = !rotation.active;
+  if (!rotation.active) map.setBearing(0); // "north up"
+  updateCompass();
+  showToast(rotation.active ? 'Gidiş yönü yukarı' : 'Kuzey yukarı', 'info', 2500);
+});
+
+$('orientSelect').addEventListener('change', (event) => {
+  storageSet(STORAGE_KEYS.orientation, event.target.value);
+  setTimeout(() => window.location.reload(), 150); // the map must be created again with the new setting
+});
+
 // ---------- Hand the route over to Yandex Maps (yandex.com.tr/maps) ----------
 // Picks the points that best describe the route's shape (Ramer-Douglas-Peucker style),
 // so Yandex follows our avoiding route instead of choosing its own way through a checkpoint.
@@ -1991,7 +2287,9 @@ function onGpsFix(position) {
   updateUserMarker(point, accuracy);
   updateHeading(point, heading, speed);
   const shownHeading = getHeading();
-  setArrowHeading(shownHeading !== null ? shownHeading : me.heading);
+  updateHeadingUp(shownHeading);
+  const arrowHeading = shownHeading !== null ? shownHeading : me.heading;
+  setArrowHeading(arrowHeading === null ? null : arrowScreenAngle(arrowHeading));
   checkZoneProximity(point);
   if (nav.active) onPosition(position);
 }
@@ -2149,6 +2447,9 @@ updateSearchUi();
   setThemeMode(storageGet(STORAGE_KEYS.theme) || (oldNight === '1' ? 'dark' : 'auto'), false);
   $('tomtomKey').value = storageGet(STORAGE_KEYS.tomtomKey) || '';
   setTraffic(storageGet(STORAGE_KEYS.traffic) === '1', false);
+  $('orientSelect').value = storageGet(STORAGE_KEYS.orientation) || 'north';
+  $('hazardToggle').checked = storageGet(STORAGE_KEYS.hazards) !== '0';
+  initRotation();
 }
 setBeep(storageGet(STORAGE_KEYS.beep) !== '0', false);
 useGpsAsStart();
