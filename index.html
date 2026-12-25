@@ -76,8 +76,8 @@
   .row { display: flex; gap: 8px; }
   .row > * { flex: 1; min-width: 0; }
   .row > button[style] { flex: 0 0 auto; }
-  .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 4px; background: var(--paper); border-radius: 14px; }
-  .seg button { border: 0; background: transparent; min-height: 42px; }
+  .seg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 4px; background: var(--paper); border-radius: 14px; }
+  .seg button { border: 0; background: transparent; min-height: 42px; padding: 0 4px; font-size: .92rem; }
   .seg button[aria-pressed="true"] { background: var(--route); color: #fff; }
   .seg button[data-mode="zone"][aria-pressed="true"] { background: var(--alert); }
   label.check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
@@ -143,6 +143,15 @@
   .routeOptions button[aria-pressed="true"] span { color: rgba(255, 255, 255, .85); }
   .alt-bubble { background: var(--card); color: var(--ink); border: 2px solid #8a93a5; border-radius: 12px; padding: 3px 8px; font-weight: 800; font-size: .85rem; white-space: nowrap; text-align: center; box-shadow: 0 2px 6px rgba(0, 0, 0, .35); }
   body.rotating-map .me-wrap .me-arrow { transition: none; }
+  .seg button[data-mode="place"][aria-pressed="true"] { background: #7b3fe4; }
+  #placeList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  #placeList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 12px; background: var(--paper); }
+  #placeList .place-title { flex: 1; min-width: 0; font-weight: 600; cursor: pointer; }
+  #placeList button { min-height: 36px; }
+  .place-pin { position: relative; width: 12px; height: 12px; }
+  .place-dot { position: absolute; inset: 0; border-radius: 50%; background: #7b3fe4; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
+  .place-name { position: absolute; left: 16px; top: -3px; padding: 2px 8px; border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 700; font-size: .85rem; white-space: nowrap; box-shadow: 0 1px 5px rgba(0, 0, 0, .35); }
+  .hide-place-names .place-name { display: none; }
 </style>
 </head>
 <body>
@@ -178,6 +187,7 @@
         <button type="button" data-mode="zone" aria-pressed="true">Çevirme</button>
         <button type="button" data-mode="start" aria-pressed="false">Başlangıç</button>
         <button type="button" data-mode="dest" aria-pressed="false">Varış</button>
+        <button type="button" data-mode="place" aria-pressed="false">Yer</button>
       </div>
     </div>
 
@@ -241,6 +251,12 @@
       <button id="sheetVoiceTestBtn" type="button">Sesi dene</button>
     </div>
 
+    <div class="group" id="placeGroup" hidden>
+      <p class="label">Yerlerim</p>
+      <ul id="placeList"></ul>
+      <p class="hint">Bu yerlerin adı haritada yazılı görünür, 100 metre yaklaşınca sesli söylenir.</p>
+    </div>
+
     <div class="group">
       <p class="label">Çevirme noktaları</p>
       <ul id="zoneList"></ul>
@@ -274,10 +290,11 @@
         </select>
         <p class="label">Harita yönü</p>
         <select id="orientSelect" aria-label="Harita yönü">
-          <option value="north" selected>Kuzey yukarı (sabit)</option>
-          <option value="heading">Gidiş yönü yukarı (deneysel)</option>
+          <option value="manual" selected>Elle çevir (iki parmakla döndür)</option>
+          <option value="heading">Gidiş yönü yukarı (otomatik döner)</option>
+          <option value="north">Kuzey yukarı (hiç dönmesin)</option>
         </select>
-        <p class="hint">Değiştirince sayfa yenilenir. Gidiş yönü yukarıdayken harita döner, sokak yazıları yan veya ters görünebilir.</p>
+        <p class="hint">Değiştirince sayfa yenilenir. Elle çevirmek için haritaya iki parmakla dokunup kapak çevirir gibi döndürün, pusula düğmesi haritayı kuzeye hizalar. Harita dönünce sokak yazıları yan veya ters görünebilir.</p>
         <label class="check"><input id="hazardToggle" type="checkbox" checked> Kasis, okul, hız kamerası, hemzemin geçit uyarıları</label>
         <label class="check"><input id="altToggle" type="checkbox" checked> Alternatif (yedek) rotaları göster</label>
         <p class="hint">Harita verisi © OpenStreetMap katkıda bulunanları.</p>
@@ -364,6 +381,7 @@ const STORAGE_KEYS = {
   orientation: 'routeAssistant.orientation.v1',
   hazards: 'routeAssistant.hazards.v1',
   alternatives: 'routeAssistant.alternatives.v1',
+  places: 'routeAssistant.places.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -387,6 +405,7 @@ const state = {
   lastSteps: null,    // turn steps of the last avoiding route
   lastDuration: 0,    // seconds
   traffic: false,     // traffic layer and traffic-colored route
+  places: [],         // saved named places: shown with their names on the map
   routeOptions: [],   // the chosen route first, then alternatives
   routeIndex: 0,      // which option is selected
   normalRoute: null,  // the route without checkpoints (drawn dashed for comparison)
@@ -434,8 +453,8 @@ function pruneZones() {
 // Rotation is only switched on when chosen in the settings (and when the plugin script has loaded).
 const map = L.map('map', {
   zoomControl: false,
-  rotate: storageGet(STORAGE_KEYS.orientation) === 'heading',
-  bearing: 0, touchRotate: false, shiftKeyRotate: false, rotateControl: false,
+  rotate: (storageGet(STORAGE_KEYS.orientation) || 'manual') !== 'north',
+  bearing: 0, touchRotate: true, shiftKeyRotate: false, rotateControl: false,
 }).setView(ISTANBUL_CENTER, 11);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
@@ -448,6 +467,7 @@ map.getPane('trafficPane').style.zIndex = 250;
 map.getPane('trafficPane').style.pointerEvents = 'none';
 
 const zoneLayer = L.layerGroup().addTo(map);
+const placeLayer = L.layerGroup().addTo(map);
 const pointLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
 const navLayer = L.layerGroup().addTo(map);
@@ -805,6 +825,7 @@ map.on('click', (event) => {
   }
   if (state.tapMode === 'zone') addZone(lat, lng);
   else if (state.tapMode === 'start') { state.start = { lat, lng }; state.startIsGps = false; renderPoints(); }
+  else if (state.tapMode === 'place') addPlace(lat, lng);
   else { state.dest = { lat, lng }; renderPoints(); }
 });
 
@@ -877,12 +898,14 @@ const SEARCH_LABELS = {
   zone: 'Çevirme noktası adresi ara',
   start: 'Başlangıç adresi ara',
   dest: 'Varış adresi ara',
+  place: 'Yer adı ara (adı haritada görünsün)',
 };
 
 const PASTE_LABELS = {
   zone: { placeholder: 'Çevirme için koordinat/link yapıştır', button: 'Ekle' },
   start: { placeholder: 'Başlangıç için koordinat/link yapıştır', button: 'Ayarla' },
   dest: { placeholder: 'Varış için koordinat/link yapıştır', button: 'Ayarla' },
+  place: { placeholder: 'Yer için koordinat/link yapıştır', button: 'Ekle' },
 };
 
 function updateSearchUi() {
@@ -908,6 +931,10 @@ function applyLocation(lat, lng, name = '') {
     renderPoints();
     map.setView([lat, lng], 14);
     setStatus('Başlangıç noktası ayarlandı.');
+  } else if (state.tapMode === 'place') {
+    addPlace(lat, lng, name);
+    map.setView([lat, lng], 16);
+    setStatus(name ? `Yer eklendi: ${name}` : 'Yer eklendi.');
   } else {
     state.dest = { lat, lng };
     renderPoints();
@@ -2096,7 +2123,7 @@ $('hazardToggle').addEventListener('change', (event) => {
 // Nothing here assumes which way the plugin turns the map: where north really is on the screen is measured
 // (two invisible markers), the map is turned step by step until the driving direction points up, and the
 // result of every step is used to learn the turning direction.
-const rotation = { active: true, gain: -1, last: null, probes: null, north: 0, lastAt: 0 };
+const rotation = { active: storageGet(STORAGE_KEYS.orientation) === 'heading', gain: -1, last: null, probes: null, north: 0, lastAt: 0, pausedUntil: 0 };
 
 const mapCanRotate = () => typeof map.setBearing === 'function' && Boolean(map.options.rotate);
 const wrap180 = (degrees) => ((((degrees + 180) % 360) + 360) % 360) - 180;
@@ -2113,13 +2140,21 @@ function destinationPoint(point, bearingDegrees, meters) {
   return [(lat2 * 180) / Math.PI, (lng2 * 180) / Math.PI];
 }
 
+// The measurement works from the phone's position, or from the middle of the map until a GPS fix exists.
+function rotationBase() {
+  if (me.point) return me.point;
+  const center = map.getCenter();
+  return [center.lat, center.lng];
+}
+
 function ensureProbes() {
-  if (rotation.probes || !me.point) return rotation.probes;
+  if (rotation.probes) return rotation.probes;
+  const base = rotationBase();
   const make = (point) => L.marker(point, {
     icon: L.divIcon({ className: '', html: '<i></i>', iconSize: [2, 2], iconAnchor: [1, 1] }),
     interactive: false, keyboard: false, opacity: 0,
   }).addTo(map);
-  rotation.probes = { here: make(me.point), north: make(destinationPoint(me.point, 0, 300)) };
+  rotation.probes = { here: make(base), north: make(destinationPoint(base, 0, 300)) };
   return rotation.probes;
 }
 
@@ -2128,9 +2163,10 @@ const centerOf = (rect) => [rect.left + rect.width / 2, rect.top + rect.height /
 // Where north is on the screen: 0 = straight up, positive = clockwise. null when it cannot be measured.
 function measureNorthAngle() {
   const probes = ensureProbes();
-  if (!probes || !me.point) return null;
-  probes.here.setLatLng(me.point);
-  probes.north.setLatLng(destinationPoint(me.point, 0, 300));
+  if (!probes) return null;
+  const base = rotationBase();
+  probes.here.setLatLng(base);
+  probes.north.setLatLng(destinationPoint(base, 0, 300));
   const a = probes.here.getElement();
   const b = probes.north.getElement();
   if (!a || !b) return null;
@@ -2175,6 +2211,7 @@ function updateCompass() {
 function updateHeadingUp(heading) {
   if (!mapCanRotate() || !rotation.active || heading === null) return;
   if (nav.active && !nav.follow) return; // the driver is looking around the map
+  if (Date.now() < rotation.pausedUntil) return; // the driver turned the map by hand a moment ago
   const now = Date.now();
   if (now - rotation.lastAt < 400) return;
   rotation.lastAt = now;
@@ -2195,20 +2232,47 @@ function updateHeadingUp(heading) {
 }
 
 function initRotation() {
-  const wanted = storageGet(STORAGE_KEYS.orientation) === 'heading';
+  const wanted = (storageGet(STORAGE_KEYS.orientation) || 'manual') !== 'north';
   if (wanted && !mapCanRotate()) setStatus('Harita döndürme eklentisi yüklenemedi, harita kuzey yukarı çalışıyor.', true);
   $('compassBtn').hidden = !mapCanRotate();
   document.body.classList.toggle('rotating-map', mapCanRotate());
   updateCompass();
 }
 
+// Compass: in "heading up" mode it switches the automatic turning on/off, otherwise it just turns the map to north.
 $('compassBtn').addEventListener('click', () => {
   if (!mapCanRotate()) return;
-  rotation.active = !rotation.active;
-  if (!rotation.active) { map.setBearing(0); rotation.north = 0; rotation.last = null; } // "north up"
+  if ((storageGet(STORAGE_KEYS.orientation) || 'manual') === 'heading') {
+    rotation.active = !rotation.active;
+    if (!rotation.active) { map.setBearing(0); rotation.north = 0; rotation.last = null; }
+    showToast(rotation.active ? 'Gidiş yönü yukarı' : 'Kuzey yukarı', 'info', 2500);
+  } else {
+    map.setBearing(0);
+    rotation.north = 0;
+    rotation.last = null;
+    showToast('Kuzey yukarı', 'info', 2500);
+  }
   updateCompass();
-  showToast(rotation.active ? 'Gidiş yönü yukarı' : 'Kuzey yukarı', 'info', 2500);
 });
+
+// While the map is turned by hand: keep the compass needle and the golden arrow in step, and pause the automatic turning.
+let rotateFrame = null;
+const nextFrame = (callback) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(callback) : setTimeout(callback, 16));
+map.on('rotate moveend', () => {
+  if (!mapCanRotate() || rotateFrame) return;
+  rotateFrame = nextFrame(() => {
+    rotateFrame = null;
+    measureNorthAngle();
+    updateCompass();
+    if (me.marker) {
+      const heading = getHeading();
+      pointArrow(heading !== null ? heading : me.heading);
+    }
+  });
+});
+map.getContainer().addEventListener('touchstart', (event) => {
+  if (event.touches && event.touches.length >= 2) rotation.pausedUntil = Date.now() + 15000;
+}, { passive: true });
 
 $('orientSelect').addEventListener('change', (event) => {
   storageSet(STORAGE_KEYS.orientation, event.target.value);
@@ -2293,6 +2357,115 @@ $('altToggle').addEventListener('change', (event) => {
     renderRouteOptions();
   }
 });
+
+// ---------- Saved places ("Yerlerim"): names written on the map, spoken when passing within 100 m ----------
+const PLACE_ALERT_METERS = 100;
+const PLACE_RESET_METERS = 250;
+const placeAlerted = new Set();
+
+function loadPlaces() {
+  try {
+    const parsed = JSON.parse(storageGet(STORAGE_KEYS.places) || '[]');
+    state.places = Array.isArray(parsed) ? parsed.filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lng)) : [];
+  } catch (e) {
+    state.places = [];
+  }
+}
+function savePlaces() { storageSet(STORAGE_KEYS.places, JSON.stringify(state.places)); }
+
+function addPlace(lat, lng, name = '') {
+  const place = { id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, lat, lng, name: (name || '').trim() };
+  state.places.push(place);
+  savePlaces();
+  renderPlaces();
+  if (!place.name) queueNaming('places', place.id);
+  return place;
+}
+
+function removePlace(id) {
+  state.places = state.places.filter((place) => place.id !== id);
+  placeAlerted.delete(id);
+  savePlaces();
+  renderPlaces();
+}
+
+function renamePlace(id) {
+  const place = state.places.find((entry) => entry.id === id);
+  if (!place) return;
+  const answer = window.prompt('Yerin adı:', place.name || '');
+  if (answer === null) return;
+  place.name = answer.trim();
+  savePlaces();
+  renderPlaces();
+}
+
+// At low zoom the names would cover the map, so they are only written from zoom 13 on.
+function updatePlaceLabels() {
+  $('map').classList.toggle('hide-place-names', map.getZoom() < 13);
+}
+
+function renderPlaces() {
+  placeLayer.clearLayers();
+  const list = $('placeList');
+  list.textContent = '';
+  state.places.forEach((place) => {
+    const pin = document.createElement('div');
+    pin.className = 'place-pin';
+    const dot = document.createElement('span');
+    dot.className = 'place-dot';
+    const label = document.createElement('span');
+    label.className = 'place-name';
+    label.textContent = place.name || 'Yer';
+    pin.append(dot, label);
+    L.marker([place.lat, place.lng], {
+      icon: L.divIcon({ className: '', html: pin, iconSize: [12, 12], iconAnchor: [6, 6] }),
+      interactive: false, keyboard: false,
+    }).addTo(placeLayer);
+
+    const li = document.createElement('li');
+    const title = document.createElement('span');
+    title.className = 'place-title';
+    title.textContent = place.name || 'Yer (adı aranıyor...)';
+    title.addEventListener('click', () => map.setView([place.lat, place.lng], Math.max(map.getZoom(), 16)));
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.textContent = 'Adı';
+    rename.addEventListener('click', () => renamePlace(place.id));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'danger';
+    remove.textContent = 'Sil';
+    remove.addEventListener('click', () => removePlace(place.id));
+    li.append(title, rename, remove);
+    list.appendChild(li);
+  });
+  $('placeGroup').hidden = state.places.length === 0;
+  updatePlaceLabels();
+}
+
+// Says the name of a saved place once when the car comes within 100 m of it.
+function checkPlaceProximity(point) {
+  const heading = getHeading();
+  state.places.forEach((place) => {
+    const placePoint = [place.lat, place.lng];
+    const distance = map.distance(point, placePoint);
+    if (distance > PLACE_RESET_METERS) { placeAlerted.delete(place.id); return; }
+    if (distance > PLACE_ALERT_METERS || placeAlerted.has(place.id)) return;
+    placeAlerted.add(place.id);
+    let where = 'yakınınızda';
+    if (heading !== null) {
+      const relative = wrap180(bearingBetween(point, placePoint) - heading);
+      const angle = Math.abs(relative);
+      where = angle < 35 ? 'önünüzde' : (angle > 135 ? 'arkanızda' : (relative > 0 ? 'sağ tarafta' : 'sol tarafta'));
+    }
+    const meters = Math.max(10, Math.round(distance / 10) * 10);
+    const text = `${place.name || 'Kayıtlı yer'}, ${meters} metre ${where}`;
+    showToast(text, 'info', 8000);
+    speak(text, 'single');
+  });
+}
+
+map.on('zoomend', updatePlaceLabels);
 
 // ---------- Hand the route over to Yandex Maps (yandex.com.tr/maps) ----------
 // Picks the points that best describe the route's shape (Ramer-Douglas-Peucker style),
@@ -2425,6 +2598,7 @@ function onGpsFix(position) {
   const arrowHeading = shownHeading !== null ? shownHeading : me.heading;
   pointArrow(arrowHeading);
   checkZoneProximity(point);
+  checkPlaceProximity(point);
   if (nav.active) onPosition(position);
 }
 
@@ -2470,27 +2644,27 @@ function shortPlaceName(place) {
   return place.road || place.neighbourhood || place.district || '';
 }
 
-// Unnamed checkpoints get their name automatically (one request per second at most).
+// Unnamed checkpoints and places get their name automatically (one request per second at most).
 const nameQueue = [];
 let nameBusy = false;
 
-function queueZoneNaming(id) {
-  nameQueue.push(id);
+function queueNaming(listName, id) {
+  nameQueue.push({ listName, id });
   processNameQueue();
 }
+function queueZoneNaming(id) { queueNaming('zones', id); }
 
 async function processNameQueue() {
   if (nameBusy) return;
   nameBusy = true;
   while (nameQueue.length) {
-    const id = nameQueue.shift();
-    const zone = state.zones.find((z) => z.id === id);
-    if (zone && !zone.name) {
+    const { listName, id } = nameQueue.shift();
+    const item = state[listName].find((entry) => entry.id === id);
+    if (item && !item.name) {
       try {
-        zone.name = shortPlaceName(describePlace(await reverseGeocode(zone.lat, zone.lng)));
-        saveZones();
-        renderZones();
-      } catch (e) { /* the checkpoint simply stays unnamed */ }
+        item.name = shortPlaceName(describePlace(await reverseGeocode(item.lat, item.lng)));
+        if (listName === 'zones') { saveZones(); renderZones(); } else { savePlaces(); renderPlaces(); }
+      } catch (e) { /* the item simply stays unnamed */ }
     }
     await new Promise((resolve) => setTimeout(resolve, 1100));
   }
@@ -2572,6 +2746,8 @@ $('beepToggle').addEventListener('change', (event) => setBeep(event.target.check
 // ---------- Init ----------
 loadZones();
 renderZones();
+loadPlaces();
+renderPlaces();
 renderPoints();
 updateSearchUi();
 {
@@ -2585,7 +2761,7 @@ updateSearchUi();
   setThemeMode(storageGet(STORAGE_KEYS.theme) || (oldNight === '1' ? 'dark' : 'auto'), false);
   $('tomtomKey').value = storageGet(STORAGE_KEYS.tomtomKey) || '';
   setTraffic(storageGet(STORAGE_KEYS.traffic) === '1', false);
-  $('orientSelect').value = storageGet(STORAGE_KEYS.orientation) || 'north';
+  $('orientSelect').value = storageGet(STORAGE_KEYS.orientation) || 'manual';
   $('hazardToggle').checked = storageGet(STORAGE_KEYS.hazards) !== '0';
   $('altToggle').checked = storageGet(STORAGE_KEYS.alternatives) !== '0';
   initRotation();
