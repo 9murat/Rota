@@ -135,6 +135,14 @@
   .hazard-badge.camera { background: #e0262b; color: #fff; }
   .hazard-badge.crossing { background: #14213d; color: #fff; }
   .hazard-badge.school { background: #2f95c7; color: #fff; }
+  .routeOptions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; }
+  .routeOptions button { display: grid; gap: 2px; justify-items: start; padding: 10px 12px; min-height: 64px; text-align: left; }
+  .routeOptions button strong { font-size: 1.2rem; }
+  .routeOptions button span { font-size: .85rem; color: var(--muted); font-weight: 500; }
+  .routeOptions button[aria-pressed="true"] { background: var(--route); border-color: var(--route); color: #fff; }
+  .routeOptions button[aria-pressed="true"] span { color: rgba(255, 255, 255, .85); }
+  .alt-bubble { background: var(--card); color: var(--ink); border: 2px solid #8a93a5; border-radius: 12px; padding: 3px 8px; font-weight: 800; font-size: .85rem; white-space: nowrap; text-align: center; box-shadow: 0 2px 6px rgba(0, 0, 0, .35); }
+  body.rotating-map .me-wrap .me-arrow { transition: none; }
 </style>
 </head>
 <body>
@@ -218,6 +226,7 @@
         <button id="clearRouteBtn" type="button">Rotayı temizle</button>
       </div>
       <button id="gpsBtn" type="button">Konumumu başlangıç yap</button>
+      <div id="routeOptions" class="routeOptions" hidden></div>
       <p id="status" class="status" role="status" aria-live="polite"></p>
       <details id="stepsBox" hidden>
         <summary id="stepsSummary">Yol tarifi</summary>
@@ -270,6 +279,7 @@
         </select>
         <p class="hint">Değiştirince sayfa yenilenir. Gidiş yönü yukarıdayken harita döner, sokak yazıları yan veya ters görünebilir.</p>
         <label class="check"><input id="hazardToggle" type="checkbox" checked> Kasis, okul, hız kamerası, hemzemin geçit uyarıları</label>
+        <label class="check"><input id="altToggle" type="checkbox" checked> Alternatif (yedek) rotaları göster</label>
         <p class="hint">Harita verisi © OpenStreetMap katkıda bulunanları.</p>
       </div>
     </details>
@@ -353,6 +363,7 @@ const STORAGE_KEYS = {
   trafficUsage: 'routeAssistant.trafficUsage.v1',
   orientation: 'routeAssistant.orientation.v1',
   hazards: 'routeAssistant.hazards.v1',
+  alternatives: 'routeAssistant.alternatives.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -376,6 +387,9 @@ const state = {
   lastSteps: null,    // turn steps of the last avoiding route
   lastDuration: 0,    // seconds
   traffic: false,     // traffic layer and traffic-colored route
+  routeOptions: [],   // the chosen route first, then alternatives
+  routeIndex: 0,      // which option is selected
+  normalRoute: null,  // the route without checkpoints (drawn dashed for comparison)
 };
 
 const nav = {
@@ -1097,8 +1111,10 @@ $('destPasteBtn').addEventListener('click', pasteDestination);
 $('destQuery').addEventListener('keydown', (event) => { if (event.key === 'Enter') searchDestination(); });
 
 // ---------- Routing (OpenRouteService directions) ----------
-async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey, withSteps = false) {
+async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey, withSteps = false, alternatives = false) {
   const body = { coordinates, instructions: withSteps, preference: 'recommended' };
+  // up to 3 routes in total; alternatives must differ clearly from each other and not be much slower
+  if (alternatives) body.alternative_routes = { target_count: 3, weight_factor: 1.6, share_factor: 0.6 };
   const options = {};
   if (avoidRings.length) {
     options.avoid_polygons = { type: 'MultiPolygon', coordinates: avoidRings.map((ring) => [ring]) };
@@ -1120,7 +1136,13 @@ async function fetchRoute(coordinates, avoidRings, avoidHighways, apiKey, withSt
   }
 
   const data = await response.json();
-  const feature = data.features[0];
+  const routes = (data.features || []).map(featureToRoute);
+  const main = routes[0];
+  main.alternatives = routes.slice(1);
+  return main;
+}
+
+function featureToRoute(feature) {
   return {
     latlngs: feature.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
     distance: feature.properties.summary.distance,
@@ -1169,10 +1191,26 @@ async function planRoute(options = {}) {
   const rings = state.zones.flatMap((zone) => zonePolygons(zone));
 
   try {
-    const safe = await fetchRoute(coordinates, rings, avoidHighways, apiKey, true);
+    // alternatives are only offered before driving, not while a route is being followed
+    const wantAlternatives = !nav.active && $('altToggle').checked;
+    let alternativesNote = '';
+    let safe;
+    try {
+      safe = await fetchRoute(coordinates, rings, avoidHighways, apiKey, true, wantAlternatives);
+    } catch (error) {
+      if (!wantAlternatives || [401, 403, 429].includes(error.status)) throw error;
+      safe = await fetchRoute(coordinates, rings, avoidHighways, apiKey, true, false); // server did not accept alternatives
+      alternativesNote = '\nAlternatif rota alınamadı.';
+    }
+    if (wantAlternatives && !alternativesNote && !safe.alternatives.length) alternativesNote = '\nBu yolculuk için farklı bir alternatif rota bulunamadı.';
     const normal = rings.length ? await fetchRoute(coordinates, [], avoidHighways, apiKey) : safe;
 
-    const line = drawRoute(safe, rings.length ? normal : null);
+    state.routeOptions = [safe, ...(wantAlternatives ? safe.alternatives : [])].slice(0, 3);
+    state.routeOptions.forEach((route, i) => { route.optionIndex = i; });
+    state.routeIndex = 0;
+    state.normalRoute = rings.length ? normal : null;
+    const line = drawRoute(safe, state.normalRoute, state.routeOptions.slice(1));
+    renderRouteOptions();
     if (options.fit !== false) map.fitBounds(line.getBounds(), { padding: [40, 40] });
     state.lastRoute = safe.latlngs;
     state.lastSteps = safe.steps;
@@ -1191,7 +1229,7 @@ async function planRoute(options = {}) {
         ? `\nNormal rota ${hits} çevirme noktasına denk geliyordu. Yeni rota ${extra > 0 ? extra + ' dk daha uzun' : 'aynı sürede'}.`
         : '\nNormal rota işaretli noktalara uğramıyor.';
     }
-    setStatus(message);
+    setStatus(message + alternativesNote);
     $('navBtn').disabled = false;
     return true;
   } catch (error) {
@@ -1341,7 +1379,8 @@ function findNextStep(along) {
 const ARROW_SVG = '<svg class="me-arrow" viewBox="0 0 48 48" aria-hidden="true">'
   + '<defs><linearGradient id="goldArrow" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe680"/><stop offset="1" stop-color="#f0a200"/></linearGradient></defs>'
   + '<path d="M24 3 L42 43 L24 34 L6 43 Z" fill="url(#goldArrow)" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round"/>'
-  + '<path d="M24 3 L24 34 L6 43 Z" fill="#000000" opacity="0.14"/></svg>';
+  + '<path d="M24 3 L24 34 L6 43 Z" fill="#000000" opacity="0.14"/>'
+  + '<circle class="arrow-tip" cx="24" cy="3" r="1" fill="none"/><circle class="arrow-tail" cx="24" cy="34" r="1" fill="none"/></svg>';
 
 function updateUserMarker(point, accuracy) {
   if (!me.marker) {
@@ -1695,7 +1734,7 @@ function routeArrowPoints(latlngs, spacing) {
   return result;
 }
 
-function drawRoute(route, normalRoute) {
+function drawRoute(route, normalRoute, others = []) {
   routeLayer.clearLayers();
   routeDecor = [];
   resetRouteParts();
@@ -1704,6 +1743,7 @@ function drawRoute(route, normalRoute) {
   if (normalRoute) {
     L.polyline(normalRoute.latlngs, { color: '#5b6577', weight: 4, dashArray: '8 8', opacity: 0.8, interactive: false }).addTo(routeLayer);
   }
+  others.forEach((other) => drawAlternativeRoute(other, route));
   routeParts.latlngs = route.latlngs;
   routeParts.casing = L.polyline(route.latlngs, { color: routeCasingColor(), weight: 13, opacity: 0.95, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(routeLayer);
   routeParts.runs = L.layerGroup().addTo(routeLayer);
@@ -2053,9 +2093,14 @@ $('hazardToggle').addEventListener('change', (event) => {
 });
 
 // ---------- Map rotation (experimental): heading-up with a "north up" compass button ----------
-const rotation = { active: true, sign: null, lastAt: 0 };
+// Nothing here assumes which way the plugin turns the map: where north really is on the screen is measured
+// (two invisible markers), the map is turned step by step until the driving direction points up, and the
+// result of every step is used to learn the turning direction.
+const rotation = { active: true, gain: -1, last: null, probes: null, north: 0, lastAt: 0 };
 
 const mapCanRotate = () => typeof map.setBearing === 'function' && Boolean(map.options.rotate);
+const wrap180 = (degrees) => ((((degrees + 180) % 360) + 360) % 360) - 180;
+const wrap360 = (degrees) => ((degrees % 360) + 360) % 360;
 
 function destinationPoint(point, bearingDegrees, meters) {
   const R = 6371000;
@@ -2068,75 +2113,84 @@ function destinationPoint(point, bearingDegrees, meters) {
   return [(lat2 * 180) / Math.PI, (lng2 * 180) / Math.PI];
 }
 
-// Which way does the plugin turn? Returns +1 when setBearing(heading) puts the travel direction at the top of
-// the screen, -1 when setBearing(360 - heading) does. `measure(bearing)` returns the on-screen vector [dx, dy]
-// from the car to a point 200 m ahead after the map was turned to `bearing`.
-function detectRotationSign(heading, measure) {
-  const upness = (bearing) => {
-    const [dx, dy] = measure(bearing);
-    return -dy / (Math.hypot(dx, dy) || 1);
-  };
-  if (upness(heading) > 0.8) return 1;
-  if (upness((360 - heading) % 360) > 0.8) return -1;
-  return -1; // could not tell: assume the common convention
-}
-
-// Real measurement: two invisible markers (the car and a point 200 m ahead) and their on-screen positions.
-function makeProbeMeasure(center, heading) {
+function ensureProbes() {
+  if (rotation.probes || !me.point) return rotation.probes;
   const make = (point) => L.marker(point, {
     icon: L.divIcon({ className: '', html: '<i></i>', iconSize: [2, 2], iconAnchor: [1, 1] }),
     interactive: false, keyboard: false, opacity: 0,
   }).addTo(map);
-  const here = make(center);
-  const ahead = make(destinationPoint(center, heading, 200));
-  const measure = (bearing) => {
-    map.setBearing(bearing);
-    const a = here.getElement().getBoundingClientRect();
-    const b = ahead.getElement().getBoundingClientRect();
-    return [b.left - a.left, b.top - a.top];
-  };
-  measure.cleanup = () => { map.removeLayer(here); map.removeLayer(ahead); };
-  return measure;
+  rotation.probes = { here: make(me.point), north: make(destinationPoint(me.point, 0, 300)) };
+  return rotation.probes;
 }
 
-// Screen angle (clockwise from the top) of north: 0 while the map is not rotated.
-function northScreenAngle() {
-  if (!mapCanRotate() || rotation.sign === null) return 0;
-  const bearing = map.getBearing();
-  return rotation.sign === 1 ? -bearing : bearing;
+const centerOf = (rect) => [rect.left + rect.width / 2, rect.top + rect.height / 2];
+
+// Where north is on the screen: 0 = straight up, positive = clockwise. null when it cannot be measured.
+function measureNorthAngle() {
+  const probes = ensureProbes();
+  if (!probes || !me.point) return null;
+  probes.here.setLatLng(me.point);
+  probes.north.setLatLng(destinationPoint(me.point, 0, 300));
+  const a = probes.here.getElement();
+  const b = probes.north.getElement();
+  if (!a || !b) return null;
+  const [ax, ay] = centerOf(a.getBoundingClientRect());
+  const [bx, by] = centerOf(b.getBoundingClientRect());
+  const dx = bx - ax;
+  const dy = by - ay;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.hypot(dx, dy) < 3) return null;
+  rotation.north = (Math.atan2(dx, -dy) * 180) / Math.PI;
+  return rotation.north;
 }
 
-// The golden arrow is not turned by the map, so it needs the direction relative to the screen.
-const arrowScreenAngle = (heading) => heading + northScreenAngle();
+// Extra rotation that the map/plugin adds to the arrow: measured direction minus the rotation we applied.
+function arrowExtraRotation() {
+  const element = me.marker && me.marker.getElement && me.marker.getElement();
+  if (!element || me.arrowAngle === null) return 0;
+  const tip = element.querySelector('.arrow-tip');
+  const tail = element.querySelector('.arrow-tail');
+  if (!tip || !tail) return 0;
+  const [tx, ty] = centerOf(tail.getBoundingClientRect());
+  const [px, py] = centerOf(tip.getBoundingClientRect());
+  const dx = px - tx;
+  const dy = py - ty;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.hypot(dx, dy) < 2) return 0;
+  return wrap180((Math.atan2(dx, -dy) * 180) / Math.PI - me.arrowAngle);
+}
+
+// Makes the golden arrow point along the driving direction as seen on the screen.
+function pointArrow(heading) {
+  if (heading === null || heading === undefined) { setArrowHeading(null); return; }
+  if (!mapCanRotate()) { setArrowHeading(heading); return; }
+  const north = measureNorthAngle();
+  setArrowHeading(wrap360(heading + (north === null ? 0 : north) - arrowExtraRotation()));
+}
 
 function updateCompass() {
-  $('compassNeedle').style.transform = `rotate(${northScreenAngle()}deg)`;
+  $('compassNeedle').style.transform = `rotate(${rotation.north}deg)`;
   $('compassBtn').setAttribute('aria-pressed', String(rotation.active));
 }
 
-// Turns the map (smoothly, at most 35 degrees per step) so the driving direction points up.
+// Turns the map (at most 35 degrees per step) until the driving direction points up.
 function updateHeadingUp(heading) {
   if (!mapCanRotate() || !rotation.active || heading === null) return;
   if (nav.active && !nav.follow) return; // the driver is looking around the map
   const now = Date.now();
   if (now - rotation.lastAt < 400) return;
   rotation.lastAt = now;
-  if (rotation.sign === null) {
-    let measure = null;
-    try {
-      measure = makeProbeMeasure(me.point, heading);
-      rotation.sign = detectRotationSign(heading, measure);
-    } catch (e) {
-      rotation.sign = -1;
-    } finally {
-      if (measure && measure.cleanup) measure.cleanup();
-    }
+  const north = measureNorthAngle();
+  if (north === null) return;
+  const bearing = map.getBearing();
+  if (rotation.last) { // what did our last turn do? north moving the same way as the bearing = +1, opposite = -1
+    const turned = wrap180(bearing - rotation.last.bearing);
+    const moved = wrap180(north - rotation.last.north);
+    if (Math.abs(turned) >= 8 && Math.abs(moved) >= 4) rotation.gain = turned * moved > 0 ? 1 : -1;
   }
-  const target = rotation.sign === 1 ? heading : (360 - heading) % 360;
-  const current = map.getBearing();
-  const delta = ((target - current + 540) % 360) - 180;
-  if (Math.abs(delta) < 2) return;
-  map.setBearing((((current + Math.max(-35, Math.min(35, delta))) % 360) + 360) % 360);
+  rotation.last = { bearing, north };
+  const error = wrap180(-heading - north); // north has to end up at -heading for the driving direction to point up
+  if (Math.abs(error) < 3) { updateCompass(); return; }
+  const step = Math.max(-35, Math.min(35, error));
+  map.setBearing(wrap360(bearing + step * rotation.gain));
   updateCompass();
 }
 
@@ -2144,13 +2198,14 @@ function initRotation() {
   const wanted = storageGet(STORAGE_KEYS.orientation) === 'heading';
   if (wanted && !mapCanRotate()) setStatus('Harita döndürme eklentisi yüklenemedi, harita kuzey yukarı çalışıyor.', true);
   $('compassBtn').hidden = !mapCanRotate();
+  document.body.classList.toggle('rotating-map', mapCanRotate());
   updateCompass();
 }
 
 $('compassBtn').addEventListener('click', () => {
   if (!mapCanRotate()) return;
   rotation.active = !rotation.active;
-  if (!rotation.active) map.setBearing(0); // "north up"
+  if (!rotation.active) { map.setBearing(0); rotation.north = 0; rotation.last = null; } // "north up"
   updateCompass();
   showToast(rotation.active ? 'Gidiş yönü yukarı' : 'Kuzey yukarı', 'info', 2500);
 });
@@ -2158,6 +2213,85 @@ $('compassBtn').addEventListener('click', () => {
 $('orientSelect').addEventListener('change', (event) => {
   storageSet(STORAGE_KEYS.orientation, event.target.value);
   setTimeout(() => window.location.reload(), 150); // the map must be created again with the new setting
+});
+
+// ---------- Alternative (backup) routes ----------
+// The point of the alternative that lies farthest from the chosen route: a good place for its time label.
+function farthestFromRoute(alternative, main) {
+  const step = Math.max(1, Math.floor(main.length / 150));
+  const sampled = main.filter((_, i) => i % step === 0 || i === main.length - 1);
+  const altStep = Math.max(1, Math.floor(alternative.length / 40));
+  let best = alternative[Math.floor(alternative.length / 2)];
+  let bestDistance = -1;
+  for (let i = 0; i < alternative.length; i += altStep) {
+    let nearest = Infinity;
+    for (let j = 0; j < sampled.length - 1; j++) nearest = Math.min(nearest, distanceToSegmentMeters(alternative[i], sampled[j], sampled[j + 1]));
+    if (nearest > bestDistance) { bestDistance = nearest; best = alternative[i]; }
+  }
+  return best;
+}
+
+// Gray line plus a time bubble; tapping either selects this alternative.
+function drawAlternativeRoute(other, main) {
+  const choose = () => selectRoute(other.optionIndex);
+  const round = { lineCap: 'round', lineJoin: 'round' };
+  L.polyline(other.latlngs, { ...round, color: routeCasingColor(), weight: 11, opacity: 0.85 }).on('click', choose).addTo(routeLayer);
+  L.polyline(other.latlngs, { ...round, color: '#8a93a5', weight: 7, opacity: 0.95 }).on('click', choose).addTo(routeLayer);
+  const minutes = formatMin(other.duration);
+  const diff = minutes - formatMin(main.duration);
+  const text = `${minutes} dk${diff ? ` (${diff > 0 ? '+' : ''}${diff})` : ''}`;
+  const icon = L.divIcon({ className: '', html: `<div class="alt-bubble">${text}</div>`, iconSize: [84, 26], iconAnchor: [42, 13] });
+  L.marker(farthestFromRoute(other.latlngs, main.latlngs), { icon, keyboard: false }).on('click', choose).addTo(routeLayer);
+}
+
+// Cards under the route buttons: one per route, the selected one highlighted.
+function renderRouteOptions() {
+  const box = $('routeOptions');
+  box.textContent = '';
+  const options = state.routeOptions || [];
+  if (options.length < 2) { box.hidden = true; return; }
+  const fastest = Math.min(...options.map((route) => formatMin(route.duration)));
+  options.forEach((route, i) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(i === state.routeIndex));
+    const time = document.createElement('strong');
+    time.textContent = `${formatMin(route.duration)} dk`;
+    const detail = document.createElement('span');
+    const diff = formatMin(route.duration) - fastest;
+    detail.textContent = `${formatKm(route.distance)} km${diff > 0 ? ` · +${diff} dk` : ' · en hızlı'}`;
+    button.append(time, detail);
+    button.addEventListener('click', () => selectRoute(i));
+    box.appendChild(button);
+  });
+  box.hidden = false;
+}
+
+// Makes another option the active route (used by navigation, Yandex and the written directions).
+function selectRoute(index) {
+  if (nav.active) return;
+  const route = state.routeOptions[index];
+  if (!route || index === state.routeIndex) return;
+  state.routeIndex = index;
+  state.lastRoute = route.latlngs;
+  state.lastSteps = route.steps;
+  state.lastDuration = route.duration;
+  drawRoute(route, state.normalRoute, state.routeOptions.filter((_, i) => i !== index));
+  renderSteps(route);
+  applyTrafficColors(route);
+  fetchHazards(route);
+  renderRouteOptions();
+  setStatus(`Seçilen rota: ${formatKm(route.distance)} km · ${formatMin(route.duration)} dk`);
+}
+
+$('altToggle').addEventListener('change', (event) => {
+  storageSet(STORAGE_KEYS.alternatives, event.target.checked ? '1' : '0');
+  if (!event.target.checked && state.routeOptions.length > 1 && !nav.active) {
+    state.routeOptions = [state.routeOptions[state.routeIndex]];
+    state.routeIndex = 0;
+    drawRoute(state.routeOptions[0], state.normalRoute, []);
+    renderRouteOptions();
+  }
 });
 
 // ---------- Hand the route over to Yandex Maps (yandex.com.tr/maps) ----------
@@ -2289,7 +2423,7 @@ function onGpsFix(position) {
   const shownHeading = getHeading();
   updateHeadingUp(shownHeading);
   const arrowHeading = shownHeading !== null ? shownHeading : me.heading;
-  setArrowHeading(arrowHeading === null ? null : arrowScreenAngle(arrowHeading));
+  pointArrow(arrowHeading);
   checkZoneProximity(point);
   if (nav.active) onPosition(position);
 }
@@ -2389,6 +2523,10 @@ $('whereBtn').addEventListener('click', whereAmI);
 function clearRoute() {
   routeLayer.clearLayers();
   resetRouteParts();
+  state.routeOptions = [];
+  state.routeIndex = 0;
+  state.normalRoute = null;
+  renderRouteOptions();
   routeDecor = [];
   $('stepsBox').hidden = true;
   $('stepsList').textContent = '';
@@ -2449,6 +2587,7 @@ updateSearchUi();
   setTraffic(storageGet(STORAGE_KEYS.traffic) === '1', false);
   $('orientSelect').value = storageGet(STORAGE_KEYS.orientation) || 'north';
   $('hazardToggle').checked = storageGet(STORAGE_KEYS.hazards) !== '0';
+  $('altToggle').checked = storageGet(STORAGE_KEYS.alternatives) !== '0';
   initRotation();
 }
 setBeep(storageGet(STORAGE_KEYS.beep) !== '0', false);
