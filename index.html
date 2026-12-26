@@ -152,6 +152,7 @@
   .place-dot { position: absolute; inset: 0; border-radius: 50%; background: #7b3fe4; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
   .place-name { position: absolute; left: 16px; top: -3px; padding: 2px 8px; border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 700; font-size: .85rem; white-space: nowrap; box-shadow: 0 1px 5px rgba(0, 0, 0, .35); }
   .hide-place-names .place-name { display: none; }
+  .navThen { margin-top: 4px; font-size: 1rem; opacity: .9; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -309,6 +310,7 @@
   <div>
     <div class="navDist" id="navDist"></div>
     <div class="navInstr" id="navInstr"></div>
+    <div class="navThen" id="navThen" hidden></div>
   </div>
 </div>
 
@@ -1279,7 +1281,7 @@ const TURN_TEXT = {
   0: 'sola dönün', 1: 'sağa dönün', 2: 'keskin sola dönün', 3: 'keskin sağa dönün',
   4: 'hafif sola dönün', 5: 'hafif sağa dönün', 6: 'düz devam edin', 7: 'kavşağa girin',
   8: 'kavşaktan çıkın', 9: 'U dönüşü yapın', 10: 'varış noktasına ulaşacaksınız', 11: 'yola çıkın',
-  12: 'solda kalın', 13: 'sağda kalın',
+  12: 'çatalda sola gidin', 13: 'çatalda sağa gidin',
 };
 const TURN_ICON = {
   0: '←', 1: '→', 2: '↙', 3: '↘', 4: '↖', 5: '↗', 6: '↑', 7: '⟳', 8: '⟳', 9: '↶', 10: '⚑', 11: '↑', 12: '↖', 13: '↗',
@@ -1448,11 +1450,42 @@ function setArrowHeading(degrees) {
   arrow.style.transform = `rotate(${next}deg)`;
 }
 
+const CHAIN_METERS = 250;      // a second turn this soon after the first one is announced together with it
+const CHAIN_IMMEDIATE_METERS = 60; // ... and "right away" when it follows within this distance
+
+// The turn that follows `next` closely, or null: { step, gap } where gap = meters between the two turns.
+function chainInfo(next) {
+  const following = nav.steps[next.index + 1];
+  const gap = next.step.distance;
+  if (!following || !TURN_TYPES.has(next.step.type) || !TURN_TYPES.has(following.type)) return null;
+  if (!Number.isFinite(gap) || gap <= 0 || gap > CHAIN_METERS) return null;
+  return { step: following, gap };
+}
+
+const roundTen = (meters) => Math.max(10, Math.round(meters / 10) * 10);
+
+// ", ardından hemen sağa dönün" / ", ardından 120 metre sonra sağa dönün" (empty when no close turn follows)
+function chainSpeech(next) {
+  const chain = chainInfo(next);
+  if (!chain) return '';
+  const phrase = describeStep(chain.step).text;
+  return chain.gap <= CHAIN_IMMEDIATE_METERS ? `, ardından hemen ${phrase}` : `, ardından ${roundTen(chain.gap)} metre sonra ${phrase}`;
+}
+
 function renderBanner(next) {
   const { text, street } = describeStep(next.step);
   $('navIcon').textContent = TURN_ICON[next.step.type] || '↑';
   $('navDist').textContent = formatDistance(next.distance);
   $('navInstr').textContent = capitalize(text) + (street ? ` · ${street}` : '');
+  const chain = chainInfo(next);
+  const then = $('navThen');
+  if (chain) {
+    const phrase = capitalize(describeStep(chain.step).text);
+    then.textContent = `${TURN_ICON[chain.step.type] || ''} Ardından ${chain.gap <= CHAIN_IMMEDIATE_METERS ? 'hemen' : `${roundTen(chain.gap)} m sonra`}: ${phrase}`;
+    then.hidden = false;
+  } else {
+    then.hidden = true;
+  }
 }
 
 function maybeAnnounce(next) {
@@ -1463,12 +1496,13 @@ function maybeAnnounce(next) {
     if (next.distance <= threshold && !nav.announced.has(key)) {
       ANNOUNCE_AT.filter((t) => t >= threshold).forEach((t) => nav.announced.add(`${next.index}:${t}`));
       const streetPart = street ? `, ${street}` : '';
+      const chain = isArrival ? '' : chainSpeech(next);
       if (isArrival) {
         speak(next.distance > 100 ? `${spokenDistance(next.distance)} sonra varış noktasına ulaşacaksınız` : 'Varış noktasına ulaşmak üzeresiniz');
       } else if (next.distance <= 100) {
-        speak(`${capitalize(text)}${streetPart}`);
+        speak(`${capitalize(text)}${streetPart}${chain}`);
       } else {
-        speak(`${spokenDistance(next.distance)} sonra ${text}${streetPart}`);
+        speak(`${spokenDistance(next.distance)} sonra ${text}${streetPart}${chain}`);
       }
       break;
     }
