@@ -99,11 +99,12 @@
   .navIcon { font-size: 3.2rem; line-height: 1; width: 3.6rem; text-align: center; flex: 0 0 auto; }
   .navDist { font-size: 2rem; font-weight: 800; line-height: 1.1; }
   .navInstr { font-size: 1.15rem; line-height: 1.3; }
-  .navBar { position: fixed; z-index: 1100; left: 0; right: 0; bottom: 0; display: grid; gap: 10px; max-height: 55vh; overflow-y: auto;
+  .navBar { position: fixed; z-index: 1100; left: 0; right: 0; bottom: 0; display: grid; gap: 8px; max-height: 55vh; overflow-y: auto;
     background: var(--card); border-radius: 22px 22px 0 0; box-shadow: var(--shadow);
-    padding: 14px 14px calc(env(safe-area-inset-bottom, 0px) + 14px); }
-  .navStats { font-weight: 800; font-size: 1.15rem; }
-  .navNotice { margin: 0; color: var(--alert); min-height: 1.3em; font-weight: 600; }
+    padding: 10px 12px calc(env(safe-area-inset-bottom, 0px) + 10px); }
+  .navStats { font-weight: 700; font-size: .95rem; opacity: .95; margin-top: 4px; }
+  .navNotice { margin: 0; color: var(--alert); font-weight: 600; }
+  .navNotice:empty { display: none; }
   .navButtons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .navZonePanel, .volumeRow { display: grid; gap: 8px; }
 
@@ -153,6 +154,10 @@
   .place-name { position: absolute; left: 16px; top: -3px; padding: 2px 8px; border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 700; font-size: .85rem; white-space: nowrap; box-shadow: 0 1px 5px rgba(0, 0, 0, .35); }
   .hide-place-names .place-name { display: none; }
   .navThen { margin-top: 4px; font-size: 1rem; opacity: .9; font-weight: 600; }
+  .navMain { display: flex; gap: 8px; }
+  .navMain button { flex: 1; min-height: 46px; }
+  .navMain #navMoreBtn { flex: 0 0 56px; font-size: 1.3rem; }
+  .navMore { display: grid; gap: 10px; }
 </style>
 </head>
 <body>
@@ -279,6 +284,8 @@
         </div>
         <p class="hint">Trafik verisi © TomTom. Anahtar sadece bu telefonda saklanır.</p>
         <label class="check"><input id="beepToggle" type="checkbox" checked> Konuşmadan önce uyarı sesi (bip) çal</label>
+        <label class="check"><input id="musicToggle" type="checkbox"> Konuşurken müziği durdur (deneysel)</label>
+        <p class="hint">Açıkken talimat konuşulurken telefon sesi tarayıcıya verir ve müzik uygulamaları durur. Bazı müzik uygulamaları konuşma bitince kendiliğinden devam etmeyebilir, o zaman elle başlatmanız gerekir.</p>
         <p class="label">Görünüm</p>
         <select id="themeSelect" aria-label="Görünüm">
           <option value="auto" selected>Otomatik (akşam karanlık)</option>
@@ -311,12 +318,12 @@
     <div class="navDist" id="navDist"></div>
     <div class="navInstr" id="navInstr"></div>
     <div class="navThen" id="navThen" hidden></div>
+    <div class="navStats" id="navStats"></div>
   </div>
 </div>
 
 <div class="navBar" id="navBar" hidden>
   <p class="navNotice" id="navNotice" role="status" aria-live="polite"></p>
-  <div class="navStats" id="navStats"></div>
   <div class="navZonePanel" id="navZonePanel" hidden>
     <select id="navLength" aria-label="Çevirme şekli ve yol boyunca uzunluk">
       <option value="0" selected>Daire (tek nokta)</option>
@@ -347,17 +354,22 @@
       <button id="navZoneCloseBtn" type="button">Kapat</button>
     </div>
   </div>
-  <div class="volumeRow">
-    <label for="navVolume">Ses seviyesi: <span id="navVolumeText">100%</span></label>
-    <input id="navVolume" type="range" min="0" max="100" step="10" value="100">
-  </div>
-  <div class="navButtons">
-    <button id="navZoneBtn" type="button">Çevirme ekle</button>
+  <div class="navMain">
+    <button id="navZoneBtn" type="button">＋ Çevirme</button>
     <button id="navFollowBtn" type="button" hidden>Takip et</button>
-    <button id="navVoiceBtn" type="button" aria-pressed="true">Ses: açık</button>
-    <button id="navVoiceTestBtn" type="button">Sesi dene</button>
-    <button id="navRerouteBtn" type="button">Yeniden hesapla</button>
+    <button id="navMoreBtn" type="button" aria-expanded="false" aria-label="Diğer seçenekler">⋯</button>
     <button id="navStopBtn" type="button" class="danger">Bitir</button>
+  </div>
+  <div class="navMore" id="navMore" hidden>
+    <div class="volumeRow">
+      <label for="navVolume">Ses seviyesi: <span id="navVolumeText">100%</span></label>
+      <input id="navVolume" type="range" min="0" max="100" step="10" value="100">
+    </div>
+    <div class="navButtons">
+      <button id="navVoiceBtn" type="button" aria-pressed="true">Ses: açık</button>
+      <button id="navVoiceTestBtn" type="button">Sesi dene</button>
+      <button id="navRerouteBtn" type="button">Yeniden hesapla</button>
+    </div>
   </div>
 </div>
 
@@ -386,6 +398,7 @@ const STORAGE_KEYS = {
   alternatives: 'routeAssistant.alternatives.v1',
   places: 'routeAssistant.places.v1',
   rotateLock: 'routeAssistant.rotateLock.v1',
+  pauseMusic: 'routeAssistant.pauseMusic.v1',
 };
 const MAX_YANDEX_VIA_POINTS = 8;  // intermediate points sent to Yandex Maps (start + 8 + destination = 10 points)
 const MIN_VIA_DEVIATION_METERS = 150; // skip via points where the route is already nearly straight
@@ -421,6 +434,7 @@ const nav = {
   arrived: false, introSpoken: false, wakeLock: null, lastPos: null,
   rerouting: false, lastRerouteAt: 0, pickZone: false, volume: 1, beepOn: true,
   hazardAnnounced: new Set(),
+  pauseMusic: false,
 };
 
 // Live phone position (tracked from the moment the app opens)
@@ -1308,6 +1322,43 @@ function describeStep(step) {
 
 function setNavNotice(message) { $('navNotice').textContent = message || ''; }
 
+// Optional "pause music while speaking": a silent sound plays while an instruction is spoken, so Android gives the
+// audio focus to the browser and music apps pause. (Experimental: some music apps do not restart by themselves.)
+let focusAudio = null;
+let focusReleaseTimer = null;
+
+function makeSilentWavUrl(seconds = 1) {
+  const sampleRate = 8000;
+  const samples = sampleRate * seconds;
+  const buffer = new ArrayBuffer(44 + samples);
+  const view = new DataView(buffer);
+  const write = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  write(0, 'RIFF'); view.setUint32(4, 36 + samples, true); write(8, 'WAVE'); write(12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate, true);
+  view.setUint16(32, 1, true); view.setUint16(34, 8, true); write(36, 'data'); view.setUint32(40, samples, true);
+  new Uint8Array(buffer, 44).fill(128); // 8-bit silence
+  return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+}
+
+function acquireAudioFocus() {
+  if (!nav.pauseMusic) return;
+  clearTimeout(focusReleaseTimer);
+  try {
+    if (!focusAudio) { focusAudio = new Audio(makeSilentWavUrl(1)); focusAudio.loop = true; }
+    const promise = focusAudio.play();
+    if (promise && promise.catch) promise.catch(() => {});
+  } catch (e) { /* optional */ }
+}
+
+function scheduleAudioFocusRelease() {
+  clearTimeout(focusReleaseTimer);
+  focusReleaseTimer = setTimeout(() => {
+    if ('speechSynthesis' in window && speechSynthesis.speaking) { scheduleAudioFocusRelease(); return; } // still talking
+    try { if (focusAudio) focusAudio.pause(); } catch (e) { /* optional */ }
+  }, 700);
+}
+
 // Attention tone: a short beep before speech makes warnings easier to notice when the voice is quiet.
 let audioCtx = null;
 
@@ -1342,6 +1393,7 @@ function playTone(kind) {
 
 function speak(text, tone = 'single') {
   if (!nav.voiceOn) return;
+  acquireAudioFocus();
   const withTone = Boolean(tone && nav.beepOn && audioCtx);
   if (withTone) playTone(tone);
   setTimeout(() => speakNow(text), withTone ? (tone === 'double' ? 520 : 320) : 0);
@@ -1355,6 +1407,8 @@ function speakNow(text) {
     utterance.volume = nav.volume; // 0..1 (1 = the maximum the browser allows)
     const voice = speechSynthesis.getVoices().find((v) => v.lang && v.lang.toLowerCase().startsWith('tr'));
     if (voice) utterance.voice = voice;
+    utterance.onend = scheduleAudioFocusRelease;
+    utterance.onerror = scheduleAudioFocusRelease;
     speechSynthesis.cancel();
     speechSynthesis.speak(utterance);
   } catch (e) { /* voice is optional */ }
@@ -1589,6 +1643,8 @@ function startNavigation() {
   document.body.classList.add('navigating');
   $('navBanner').hidden = false;
   $('navBar').hidden = false;
+  $('navMore').hidden = true;
+  $('navMoreBtn').setAttribute('aria-expanded', 'false');
   $('navFollowBtn').hidden = true;
   $('navIcon').textContent = '⌖';
   $('navDist').textContent = '';
@@ -1711,6 +1767,11 @@ $('navZonePickBtn').addEventListener('click', () => {
   setNavNotice('Haritada çevirme noktasına dokunun.');
 });
 $('navStopBtn').addEventListener('click', stopNavigation);
+$('navMoreBtn').addEventListener('click', () => {
+  const more = $('navMore');
+  more.hidden = !more.hidden;
+  $('navMoreBtn').setAttribute('aria-expanded', String(!more.hidden));
+});
 $('navRerouteBtn').addEventListener('click', recalculateFromHere);
 $('navFollowBtn').addEventListener('click', () => {
   nav.follow = true;
@@ -2810,6 +2871,11 @@ function setBeep(on, save = true) {
   $('beepToggle').checked = on;
   if (save) storageSet(STORAGE_KEYS.beep, on ? '1' : '0');
 }
+$('musicToggle').addEventListener('change', (event) => {
+  nav.pauseMusic = event.target.checked;
+  storageSet(STORAGE_KEYS.pauseMusic, nav.pauseMusic ? '1' : '0');
+  if (!nav.pauseMusic) scheduleAudioFocusRelease();
+});
 $('themeSelect').addEventListener('change', (event) => setThemeMode(event.target.value));
 $('themeBtn').addEventListener('click', () => setThemeMode(document.body.classList.contains('night') ? 'light' : 'dark'));
 setInterval(applyTheme, 60000);
@@ -2836,6 +2902,8 @@ updateSearchUi();
   $('orientSelect').value = storageGet(STORAGE_KEYS.orientation) || 'manual';
   $('hazardToggle').checked = storageGet(STORAGE_KEYS.hazards) !== '0';
   $('altToggle').checked = storageGet(STORAGE_KEYS.alternatives) !== '0';
+  nav.pauseMusic = storageGet(STORAGE_KEYS.pauseMusic) === '1';
+  $('musicToggle').checked = nav.pauseMusic;
   initRotation();
 }
 setBeep(storageGet(STORAGE_KEYS.beep) !== '0', false);
